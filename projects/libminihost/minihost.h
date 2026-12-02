@@ -81,6 +81,11 @@ extern "C" {
 #endif
 
 // API version components. Bump per the policy described above.
+// 2.12.0: added mh_graph_add_delay and mh_graph_add_signal (MH_NODE_DELAY,
+//   MH_NODE_SIGNAL). A delay of at least max_block_size samples may close
+//   a cycle, so a graph can hold feedback loops. Added
+//   mh_graph_add_midi_processor_ex / _set_midi_processor_params_ex with
+//   MH_MIDI_OP_CHANNEL_MAP and MH_MIDI_OP_CC_MAP (additive).
 // 2.11.0: added mh_graph_set_node_bypass and mh_graph_get_node_time (per-node
 //   processing time, for load meters). mh_graph_compile now compensates
 //   latency where branches meet: an input that arrives earlier than the
@@ -151,7 +156,7 @@ extern "C" {
 //   mh_graph_* (parallel bus) -> mh_bus_* / MH_PluginGraph -> MH_PluginBus,
 //   and mh_graph_v2_* (DAG) -> mh_graph_* / MH_GraphV2 -> MH_PluginGraph.
 #define MH_API_VERSION_MAJOR 2
-#define MH_API_VERSION_MINOR 11
+#define MH_API_VERSION_MINOR 12
 #define MH_API_VERSION_PATCH 0
 
 // Single packed integer for compile-time comparison.

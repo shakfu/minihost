@@ -9,6 +9,7 @@
 #include <memory>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
@@ -104,7 +105,24 @@ struct Node {
     bool                   has_outgoing_midi_edge = false;
 
     // For MH_NODE_MIDI_PROCESSOR only.
-    MH_MidiProcessorParams midi_processor_params{};
+    MH_MidiProcessorParamsEx midi_processor_params{};
+
+    // For MH_NODE_DELAY only. A back-edge delay (samples >=
+    // max_block_size) reads its ring in the schedule and is written
+    // after it. ring: channels * (mask + 1) floats, sized at compile.
+    int                delay_samples   = 0;
+    bool               delay_back_edge = false;
+    std::vector<float> delay_ring;
+    int                delay_mask      = 0;
+    int                delay_write     = 0;
+
+    // For MH_NODE_SIGNAL only. pos counts frames since compile; state is
+    // the noise generator's.
+    MH_SignalParams signal{};
+    double          signal_amp    = 0.0;
+    long long       signal_period = 0;   // samples; 0 = play once
+    long long       signal_pos    = 0;
+    std::uint32_t   noise_state   = 1;
 
     // MIDI buffers:
     //  - midi_out_buf: events produced by this node this block
@@ -181,6 +199,9 @@ struct MH_PluginGraph {
     std::atomic<long long>                    frames_rendered{ 0 };
     std::vector<int>       node_latency;        // per node: output latency in samples
 
+    // Back-edge delay nodes, written after the schedule runs.
+    std::vector<MH_NodeId> back_delays;
+
     // Pending MIDI for the next render_block call, indexed by node id.
     // Caller-owned pointers; cleared after each render_block.
     struct PendingMidi { const MH_MidiEvent* events; int count; };
@@ -251,9 +272,148 @@ bool checkProcessorParams(const MH_MidiProcessorParams& p,
             return false;
         }
         return true;
+    case MH_MIDI_OP_CHANNEL_MAP:
+    case MH_MIDI_OP_CC_MAP:
+        setErrf(err, n, "op %d needs mh_graph_add_midi_processor_ex", (int) op);
+        return false;
     }
     setErr(err, n, "invalid MH_MidiOp");
     return false;
+}
+
+bool checkProcessorParamsEx(const MH_MidiProcessorParamsEx& p, char* err, size_t n)
+{
+    std::underlying_type<MH_MidiOp>::type op;
+    std::memcpy(&op, &p.base.op, sizeof op);
+    if (op == MH_MIDI_OP_CHANNEL_MAP)
+    {
+        for (int i = 0; i < 16; ++i)
+            if (p.channel_map[i] < -1 || p.channel_map[i] > 15)
+            {
+                setErrf(err, n, "channel_map[%d] must be -1 or 0..15, got %d",
+                        i, p.channel_map[i]);
+                return false;
+            }
+        return true;
+    }
+    if (op == MH_MIDI_OP_CC_MAP)
+    {
+        const int v[4] = { p.src_cc, p.dst_cc, p.out_min, p.out_max };
+        const char* names[4] = { "src_cc", "dst_cc", "out_min", "out_max" };
+        for (int i = 0; i < 4; ++i)
+            if (v[i] < 0 || v[i] > 127)
+            {
+                setErrf(err, n, "%s must be in 0..127, got %d", names[i], v[i]);
+                return false;
+            }
+        return true;
+    }
+    return checkProcessorParams(p.base, err, n);
+}
+
+// The _ex params a plain MH_MidiProcessorParams stands for.
+MH_MidiProcessorParamsEx toEx(const MH_MidiProcessorParams& base)
+{
+    MH_MidiProcessorParamsEx x{};
+    x.base = base;
+    for (int i = 0; i < 16; ++i) x.channel_map[i] = i;
+    x.out_max = 127;
+    return x;
+}
+
+// Checks the fields `type` uses against the graph's sample rate.
+bool checkSignalParams(const MH_SignalParams& p, double sr, char* err, size_t n)
+{
+    if (!std::isfinite(p.level_db) || p.level_db > 0.0)
+    {
+        setErr(err, n, "level_db must be a finite number <= 0");
+        return false;
+    }
+    if (!std::isfinite(p.repeat_seconds) || p.repeat_seconds < 0.0)
+    {
+        setErr(err, n, "repeat_seconds must be a finite number >= 0");
+        return false;
+    }
+    if (p.repeat_seconds > 0.0 && std::llround(p.repeat_seconds * sr) < 1)
+    {
+        setErr(err, n, "repeat_seconds is shorter than one sample");
+        return false;
+    }
+    const double nyquist = sr / 2.0;
+    auto audible = [&](double f, const char* name) {
+        if (std::isfinite(f) && f > 0.0 && f <= nyquist) return true;
+        setErrf(err, n, "%s must be in (0, %g] Hz, got %g", name, nyquist, f);
+        return false;
+    };
+    // Read the raw integer: an out-of-range value through the enum type
+    // is undefined.
+    std::underlying_type<MH_SignalType>::type type;
+    std::memcpy(&type, &p.type, sizeof type);
+    switch (type)
+    {
+    case MH_SIGNAL_SINE:
+        return audible(p.freq, "freq");
+    case MH_SIGNAL_SWEEP:
+        if (!audible(p.f0, "f0") || !audible(p.f1, "f1")) return false;
+        if (p.f0 == p.f1)
+        {
+            setErr(err, n, "f0 and f1 must differ");
+            return false;
+        }
+        if (!std::isfinite(p.length_seconds) || p.length_seconds <= 0.0)
+        {
+            setErr(err, n, "length_seconds must be a finite number > 0");
+            return false;
+        }
+        return true;
+    case MH_SIGNAL_NOISE:
+    case MH_SIGNAL_IMPULSE:
+        return true;
+    }
+    setErr(err, n, "invalid MH_SignalType");
+    return false;
+}
+
+// A delay stores non-finite and near-denormal samples as 0.
+inline float flushSample(float x)
+{
+    return (std::isfinite(x) && std::fabs(x) >= 1e-30f) ? x : 0.0f;
+}
+
+constexpr double kTwoPi = 6.283185307179586476925286766559;
+
+// One sample of a signal node at `local` frames since it (re)started.
+double signalSample(Node& n, long long local, double sr)
+{
+    const auto& p = n.signal;
+    switch (p.type)
+    {
+    case MH_SIGNAL_SINE:
+    {
+        const double cycles = std::fmod(p.freq * ((double) local / sr), 1.0);
+        return std::sin(kTwoPi * cycles);
+    }
+    case MH_SIGNAL_NOISE:
+    {
+        if (local == 0) n.noise_state = p.seed != 0 ? p.seed : 1u;
+        std::uint32_t x = n.noise_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        n.noise_state = x;
+        return (double) x / 4294967295.0 * 2.0 - 1.0;
+    }
+    case MH_SIGNAL_SWEEP:
+    {
+        const double t = (double) local / sr;
+        if (t >= p.length_seconds) return 0.0;
+        const double L = p.length_seconds / std::log(p.f1 / p.f0);
+        return std::sin(kTwoPi * p.f0 * L * (std::exp(t / L) - 1.0));
+    }
+    case MH_SIGNAL_IMPULSE:
+        return local == 0 ? 1.0 : 0.0;
+    }
+    return 0.0;
 }
 
 // Find the edge whose (dst_node, dst_port) matches key. Returns -1
@@ -280,6 +440,13 @@ void updateCompensation(MH_PluginGraph& g)
     for (MH_NodeId id : g.schedule)
     {
         const auto& n = g.nodes[(size_t) id];
+        // A back-edge delay's input may not have run yet this block, and
+        // a delay is intentional, not latency to compensate.
+        if (n.kind == MH_NODE_DELAY && n.delay_back_edge)
+        {
+            g.node_latency[(size_t) id] = 0;
+            continue;
+        }
         int latest = 0;
         for (int port = 0; port < n.num_input_ports; ++port)
         {
@@ -569,6 +736,66 @@ extern "C" MH_NodeId mh_graph_add_mix(MH_PluginGraph* g,
     return (MH_NodeId)(g->nodes.size() - 1);
 }
 
+extern "C" MH_NodeId mh_graph_add_delay(MH_PluginGraph* g, int channels,
+                                        int samples,
+                                        char* err_buf, size_t err_buf_size)
+{
+    if (g == nullptr) { setErr(err_buf, err_buf_size, "null graph"); return -1; }
+    if (g->compiled)  { setErr(err_buf, err_buf_size,
+                               "graph already compiled"); return -1; }
+    if (channels <= 0)
+    {
+        setErr(err_buf, err_buf_size, "delay channels must be positive");
+        return -1;
+    }
+    if (samples < 0 || samples > MH_GRAPH_MAX_DELAY_SAMPLES)
+    {
+        setErrf(err_buf, err_buf_size, "delay samples must be in [0, %d], got %d",
+                MH_GRAPH_MAX_DELAY_SAMPLES, samples);
+        return -1;
+    }
+    Node n;
+    n.kind            = MH_NODE_DELAY;
+    n.input_channels  = channels;
+    n.num_input_ports = 1;
+    n.output_channels = channels;
+    n.input_sources.resize(1);
+    n.delay_samples   = samples;
+    n.delay_back_edge = samples >= g->max_block_size;
+    g->nodes.push_back(std::move(n));
+    return (MH_NodeId)(g->nodes.size() - 1);
+}
+
+extern "C" MH_NodeId mh_graph_add_signal(MH_PluginGraph* g, int channels,
+                                         const MH_SignalParams* params,
+                                         char* err_buf, size_t err_buf_size)
+{
+    if (g == nullptr || params == nullptr)
+    {
+        setErr(err_buf, err_buf_size, "null graph or params");
+        return -1;
+    }
+    if (g->compiled)  { setErr(err_buf, err_buf_size,
+                               "graph already compiled"); return -1; }
+    if (channels <= 0)
+    {
+        setErr(err_buf, err_buf_size, "signal channels must be positive");
+        return -1;
+    }
+    if (!checkSignalParams(*params, g->sample_rate, err_buf, err_buf_size))
+        return -1;
+    Node n;
+    n.kind            = MH_NODE_SIGNAL;
+    n.num_input_ports = 0;
+    n.output_channels = channels;
+    n.signal          = *params;
+    n.signal_amp      = std::pow(10.0, params->level_db / 20.0);
+    n.signal_period   = params->repeat_seconds > 0.0
+        ? std::llround(params->repeat_seconds * g->sample_rate) : 0;
+    g->nodes.push_back(std::move(n));
+    return (MH_NodeId)(g->nodes.size() - 1);
+}
+
 extern "C" MH_NodeId mh_graph_add_midi_processor(
     MH_PluginGraph* g, MH_MidiProcessorParams params,
     char* err_buf, size_t err_buf_size)
@@ -577,13 +804,29 @@ extern "C" MH_NodeId mh_graph_add_midi_processor(
     if (g->compiled)  { setErr(err_buf, err_buf_size,
                                "graph already compiled"); return -1; }
     if (!checkProcessorParams(params, err_buf, err_buf_size)) return -1;
+    const auto x = toEx(params);
+    return mh_graph_add_midi_processor_ex(g, &x, err_buf, err_buf_size);
+}
+
+extern "C" MH_NodeId mh_graph_add_midi_processor_ex(
+    MH_PluginGraph* g, const MH_MidiProcessorParamsEx* params,
+    char* err_buf, size_t err_buf_size)
+{
+    if (g == nullptr || params == nullptr)
+    {
+        setErr(err_buf, err_buf_size, "null graph or params");
+        return -1;
+    }
+    if (g->compiled)  { setErr(err_buf, err_buf_size,
+                               "graph already compiled"); return -1; }
+    if (!checkProcessorParamsEx(*params, err_buf, err_buf_size)) return -1;
     Node n;
     n.kind                  = MH_NODE_MIDI_PROCESSOR;
     n.accepts_midi          = true;
     n.produces_midi         = true;
     n.num_midi_input_ports  = 1;
     n.midi_srcs.assign(1, -1);
-    n.midi_processor_params = params;
+    n.midi_processor_params = *params;
     g->nodes.push_back(std::move(n));
     return (MH_NodeId)(g->nodes.size() - 1);
 }
@@ -596,7 +839,19 @@ extern "C" int mh_graph_set_midi_processor_params(
     auto& n = g->nodes[(size_t) node];
     if (n.kind != MH_NODE_MIDI_PROCESSOR) return 0;
     if (!checkProcessorParams(params, nullptr, 0)) return 0;
-    n.midi_processor_params = params;
+    n.midi_processor_params = toEx(params);
+    return 1;
+}
+
+extern "C" int mh_graph_set_midi_processor_params_ex(
+    MH_PluginGraph* g, MH_NodeId node, const MH_MidiProcessorParamsEx* params)
+{
+    if (g == nullptr || params == nullptr) return 0;
+    if (!inRange(node, (int) g->nodes.size())) return 0;
+    auto& n = g->nodes[(size_t) node];
+    if (n.kind != MH_NODE_MIDI_PROCESSOR) return 0;
+    if (!checkProcessorParamsEx(*params, nullptr, 0)) return 0;
+    n.midi_processor_params = *params;
     return 1;
 }
 
@@ -654,6 +909,12 @@ extern "C" int mh_graph_connect(MH_PluginGraph* g,
     {
         setErr(err_buf, err_buf_size,
                "cannot connect into an input node");
+        return 0;
+    }
+    if (dn.kind == MH_NODE_SIGNAL)
+    {
+        setErr(err_buf, err_buf_size,
+               "cannot connect into a signal node");
         return 0;
     }
     auto is_midi_kind = [](MH_NodeKind k) {
@@ -855,11 +1116,14 @@ extern "C" int mh_graph_compile(MH_PluginGraph* g,
     }
 
     // 2. Kahn topological sort. Indegree counts both audio and MIDI
-    //    incoming edges so MIDI dependencies are respected.
+    //    incoming edges so MIDI dependencies are respected. An edge into
+    //    a back-edge delay does not order the schedule: the delay reads
+    //    only samples written in earlier blocks.
     std::vector<int> indegree((size_t) N, 0);
     std::vector<std::vector<MH_NodeId>> succ((size_t) N);
     for (const auto& e : g->edges)
     {
+        if (g->nodes[(size_t) e.dst_node].delay_back_edge) continue;
         indegree[(size_t) e.dst_node]++;
         succ[(size_t) e.src_node].push_back(e.dst_node);
     }
@@ -883,7 +1147,9 @@ extern "C" int mh_graph_compile(MH_PluginGraph* g,
     }
     if ((int) order.size() != N)
     {
-        setErr(err_buf, err_buf_size, "graph contains a cycle");
+        setErrf(err_buf, err_buf_size,
+                "graph contains a cycle; a feedback loop needs a delay of at "
+                "least %d samples (max_block_size)", g->max_block_size);
         return 0;
     }
 
@@ -900,7 +1166,9 @@ extern "C" int mh_graph_compile(MH_PluginGraph* g,
         if (n.kind == MH_NODE_PLUGIN
             || n.kind == MH_NODE_MIX
             || n.kind == MH_NODE_PICK_CHANNEL
-            || n.kind == MH_NODE_MERGE_CHANNELS)
+            || n.kind == MH_NODE_MERGE_CHANNELS
+            || n.kind == MH_NODE_DELAY
+            || n.kind == MH_NODE_SIGNAL)
         {
             const int ch = n.output_channels;
             const int F  = g->max_block_size;
@@ -958,7 +1226,9 @@ extern "C" int mh_graph_compile(MH_PluginGraph* g,
         else if (n.kind == MH_NODE_PLUGIN
                  || n.kind == MH_NODE_MIX
                  || n.kind == MH_NODE_PICK_CHANNEL
-                 || n.kind == MH_NODE_MERGE_CHANNELS)
+                 || n.kind == MH_NODE_MERGE_CHANNELS
+                 || n.kind == MH_NODE_DELAY
+                 || n.kind == MH_NODE_SIGNAL)
         {
             n.out_to_caller    = false;
             n.out_caller_index = -1;
@@ -1037,6 +1307,29 @@ extern "C" int mh_graph_compile(MH_PluginGraph* g,
             ref.pool_index   = dl.out_pool;
             n.input_delays.push_back((int) g->delays.size());
             g->delays.push_back(std::move(dl));
+        }
+    }
+
+    // 8. Delay rings and signal clocks. A ring holds the delay plus one
+    //    block, rounded up to a power of two so indices wrap with a mask.
+    g->back_delays.clear();
+    for (int id = 0; id < N; ++id)
+    {
+        auto& n = g->nodes[(size_t) id];
+        if (n.kind == MH_NODE_DELAY)
+        {
+            const long long need = (long long) n.delay_samples + g->max_block_size;
+            long long len = 1;
+            while (len < need) len <<= 1;
+            n.delay_mask  = (int) (len - 1);
+            n.delay_write = 0;
+            n.delay_ring.assign((size_t) n.output_channels * (size_t) len, 0.0f);
+            if (n.delay_back_edge) g->back_delays.push_back(id);
+        }
+        else if (n.kind == MH_NODE_SIGNAL)
+        {
+            n.signal_pos  = 0;
+            n.noise_state = 1;
         }
     }
 
@@ -1407,7 +1700,8 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
                 src_n    = s.midi_out_count;
             }
 
-            const auto& p   = n.midi_processor_params;
+            const auto& px  = n.midi_processor_params;
+            const auto& p   = px.base;
             const int   cap = (int) n.midi_out_buf.size();
             int         w   = 0;
             auto push = [&](const MH_MidiEvent& e) {
@@ -1462,6 +1756,27 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
                         if (v < 1)   v = 1;
                         if (v > 127) v = 127;
                         e.data2 = (unsigned char) v;
+                    }
+                    push(e);
+                    break;
+                }
+                case MH_MIDI_OP_CHANNEL_MAP:
+                {
+                    if (is_sys) { push(e); break; }
+                    const int to = px.channel_map[channel];
+                    if (to < 0) break;
+                    e.status = (unsigned char) (status_hi | to);
+                    push(e);
+                    break;
+                }
+                case MH_MIDI_OP_CC_MAP:
+                {
+                    if (status_hi == 0xB0 && (e.data1 & 0x7F) == px.src_cc)
+                    {
+                        const double t = (double) (e.data2 & 0x7F) / 127.0;
+                        e.data1 = (unsigned char) px.dst_cc;
+                        e.data2 = (unsigned char) std::lround(
+                            px.out_min + (px.out_max - px.out_min) * t);
                     }
                     push(e);
                     break;
@@ -1568,6 +1883,55 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
             break;
         }
 
+        case MH_NODE_DELAY:
+        {
+            const auto& ref = n.input_sources[0];
+            const int   D   = n.delay_samples;
+            const int   M   = n.delay_mask;
+            for (int c = 0; c < n.output_channels; ++c)
+            {
+                float* ring = n.delay_ring.data() + (size_t) c * (size_t) (M + 1);
+                float* dst  = g->pool_ptrs[(size_t) id][(size_t) c];
+                int    w    = n.delay_write;
+                if (n.delay_back_edge)
+                {
+                    // Every sample read was written in an earlier block,
+                    // since D >= max_block_size >= nframes.
+                    for (int i = 0; i < nframes; ++i)
+                        dst[i] = ring[(w + i - D) & M];
+                    continue;
+                }
+                const float* src = ref.from_caller
+                    ? input_buffers[(size_t) ref.caller_index][c]
+                    : g->pool_ptrs[(size_t) ref.pool_index][(size_t) c];
+                for (int i = 0; i < nframes; ++i)
+                {
+                    ring[w] = flushSample(src[i]);
+                    dst[i]  = ring[(w - D) & M];
+                    w = (w + 1) & M;
+                }
+            }
+            if (!n.delay_back_edge)
+                n.delay_write = (n.delay_write + nframes) & M;
+            break;
+        }
+
+        case MH_NODE_SIGNAL:
+        {
+            auto& outvec = g->pool_ptrs[(size_t) id];
+            float* first = outvec[0];
+            for (int i = 0; i < nframes; ++i)
+            {
+                const long long t = n.signal_pos + i;
+                const long long local = n.signal_period > 0 ? t % n.signal_period : t;
+                first[i] = (float) (n.signal_amp * signalSample(n, local, g->sample_rate));
+            }
+            for (int c = 1; c < n.output_channels; ++c)
+                std::memcpy(outvec[(size_t) c], first, (size_t) nframes * sizeof(float));
+            n.signal_pos += nframes;
+            break;
+        }
+
         case MH_NODE_MERGE_CHANNELS:
         {
             auto& outvec = g->pool_ptrs[(size_t) id];
@@ -1586,6 +1950,24 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
         }
         }
     }
+    // Back-edge delays take their input now that every node has run.
+    for (MH_NodeId id : g->back_delays)
+    {
+        Node& n = g->nodes[(size_t) id];
+        const auto& ref = n.input_sources[0];
+        const int M = n.delay_mask;
+        for (int c = 0; c < n.output_channels; ++c)
+        {
+            float* ring = n.delay_ring.data() + (size_t) c * (size_t) (M + 1);
+            const float* src = ref.from_caller
+                ? input_buffers[(size_t) ref.caller_index][c]
+                : g->pool_ptrs[(size_t) ref.pool_index][(size_t) c];
+            for (int i = 0; i < nframes; ++i)
+                ring[(n.delay_write + i) & M] = flushSample(src[i]);
+        }
+        n.delay_write = (n.delay_write + nframes) & M;
+    }
+
     // Clear pending MIDI / automation -- callers must re-stage
     // every block. MIDI_INPUT staging is also borrowed-pointer state
     // and must be re-staged each block. Note: MIDI_OUTPUT counts are

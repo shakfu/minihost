@@ -8,6 +8,7 @@
 #include "sequencer.h"
 
 #include <climits>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -320,6 +321,27 @@ bool LiveEngine::start(const project::ProjectDocument& doc,
         }
     }
 
+    // Ask the device for the project's rate: the plugins were opened at
+    // it, so any other rate plays at the wrong speed and pitch. Not
+    // treated as the user's choice, so the saved device settings keep
+    // theirs. A device without the rate keeps its own, and
+    // audioDeviceAboutToStart reports the mismatch.
+    if (attach_device)
+        if (auto* dev = dm_.getCurrentAudioDevice())
+        {
+            const double want = (double) compiled_->doc.sample_rate;
+            if (std::abs(dev->getCurrentSampleRate() - want) > 0.5
+                && dev->getAvailableSampleRates().contains(want))
+            {
+                auto setup = dm_.getAudioDeviceSetup();
+                setup.sampleRate = want;
+                const auto err = dm_.setAudioDeviceSetup(setup, /*treatAsChosen=*/false);
+                if (err.isNotEmpty())
+                    std::fprintf(stderr, "audio device rate %.0f Hz failed: %s\n",
+                                 want, err.toRawUTF8());
+            }
+        }
+
     // Pre-allocate input/output buffer storage + pointer tables.
     // File-source inputs come first, then device_inputs, then
     // metronomes -- matches the loader's add-order.
@@ -345,7 +367,7 @@ bool LiveEngine::start(const project::ProjectDocument& doc,
     out_planar_.clear();
     out_ch_ptrs_.clear();
     out_top_ptrs_.clear();
-    // File-sink outputs come first, then device_outputs, then meters --
+    // File-sink outputs come first, then device_outputs, meters, scopes --
     // ordering matches the loader. File-sink buffers are recorded while
     // the transport plays.
     auto pushOut = [&](int channels) {
@@ -360,9 +382,11 @@ bool LiveEngine::start(const project::ProjectDocument& doc,
     for (const auto& on : compiled_->doc.outputs)        pushOut(on.channels);
     for (const auto& dn : compiled_->doc.device_outputs) pushOut(dn.channels);
     for (const auto& mn : compiled_->doc.meters)         pushOut(mn.channels);
+    for (const auto& sc : compiled_->doc.scopes)         pushOut(sc.channels);
     out_top_ptrs_.resize(out_ch_ptrs_.size());
     for (size_t i = 0; i < out_ch_ptrs_.size(); ++i)
         out_top_ptrs_[i] = out_ch_ptrs_[i].data();
+    dev_muted_.assign(compiled_->device_output_buffer_indices.size(), 0);
 
     if (out_planar_.empty())
     {
@@ -496,6 +520,7 @@ void LiveEngine::stop()
     closeRecorders();
     rate_mismatch_.store(false, std::memory_order_relaxed);
     mismatched_device_rate_.store(0.0, std::memory_order_relaxed);
+    protect_mutes_.store(0, std::memory_order_relaxed);
     transport_playing_.store(false);
     transport_pos_samples_ = 0;
     published_pos_.store(0);
@@ -1138,6 +1163,8 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
             // to the GUI via lock-free atomics. Cheap; we already
             // touched these samples in the graph.
             compiled_->updateMeters(out_top_ptrs_.data(), n);
+            compiled_->updateScopes(out_top_ptrs_.data(), n);
+            compiled_->updateMonitors(chunk_pos);
 
             // Flag the first block whose output contains a non-zero
             // sample; timerCallback logs it. Confirms audio is being
@@ -1178,6 +1205,27 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
         const auto& dev_idx = compiled_->device_output_buffer_indices;
         if (!dev_idx.empty())
         {
+            // protect: a node whose chunk holds a NaN or infinity is left
+            // out of the sum, and the sum is clipped to +-1 when any node
+            // is protected.
+            bool clip = false;
+            for (size_t k = 0; k < dev_idx.size(); ++k)
+            {
+                const auto& spec = compiled_->doc.device_outputs[k];
+                dev_muted_[k] = 0;
+                if (!spec.protect) continue;
+                clip = true;
+                const float* base = out_planar_[(size_t) dev_idx[k]].data();
+                for (int c = 0; c < spec.channels && !dev_muted_[k]; ++c)
+                    for (int i = 0; i < n; ++i)
+                        if (!std::isfinite(base[(size_t) c * cb_block_size_ + (size_t) i]))
+                        {
+                            dev_muted_[k] = 1;
+                            break;
+                        }
+                if (dev_muted_[k])
+                    protect_mutes_.fetch_add(1, std::memory_order_relaxed);
+            }
             // Per-device-channel mix-and-copy.
             for (int c = 0; c < numOutputChannels; ++c)
             {
@@ -1185,18 +1233,19 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
                 if (dst == nullptr) continue;
                 std::memset(dst + offset, 0,
                             (size_t) n * sizeof(float));
-                for (int buf_i : dev_idx)
+                float* d = dst + offset;
+                for (size_t k = 0; k < dev_idx.size(); ++k)
                 {
-                    const auto& spec = compiled_->doc.device_outputs[
-                        (size_t) (buf_i
-                            - (int) compiled_->doc.outputs.size())];
-                    if (c >= spec.channels) continue;
+                    const auto& spec = compiled_->doc.device_outputs[k];
+                    if (c >= spec.channels || dev_muted_[k]) continue;
                     const float* src
-                        = out_planar_[(size_t) buf_i].data()
+                        = out_planar_[(size_t) dev_idx[k]].data()
                           + (size_t) c * cb_block_size_;
-                    float* d = dst + offset;
                     for (int i = 0; i < n; ++i) d[i] += src[i];
                 }
+                if (clip)
+                    for (int i = 0; i < n; ++i)
+                        d[i] = std::clamp(d[i], -1.0f, 1.0f);
             }
         }
         else if (!compiled_->doc.outputs.empty() && !out_planar_.empty())

@@ -456,3 +456,126 @@ def test_desktop_save_keeps_automation(tmp_path):
     assert res.returncode == 0, res.stderr
     saved = json.loads((tmp_path / "p.resaved.json").read_text())
     assert saved["automation"] == lanes
+
+
+# -- delay and test_signal (docs/dev/new_nodes.md) ----------------------- #
+
+
+def _feedback_doc(**signal) -> dict:
+    # test_signal -> mix[0]; delay -> mix[1] at 0.5; mix -> delay; mix -> out.
+    # No input file: the signal is the only source.
+    return {
+        "minihost_project_version": 1,
+        "sample_rate": SR,
+        "block_size": 256,
+        "duration_seconds": 0.1,
+        "nodes": [
+            {"id": "sig", "kind": "test_signal", "channels": 2, **signal},
+            {
+                "id": "m",
+                "kind": "mix",
+                "num_inputs": 2,
+                "channels": 2,
+                "gains": [1.0, 0.5],
+            },
+            {"id": "d", "kind": "delay", "channels": 2, "samples": 1000},
+            {
+                "id": "out",
+                "kind": "output",
+                "channels": 2,
+                "sink": "out.wav",
+                "bit_depth": 32,
+            },
+        ],
+        "edges": [
+            {"src": "sig", "dst": "m", "dst_port": 0},
+            {"src": "d", "dst": "m", "dst_port": 1},
+            {"src": "m", "dst": "d"},
+            {"src": "m", "dst": "out"},
+        ],
+    }
+
+
+def test_feedback_loop_renders_in_python(tmp_path):
+    proj = tmp_path / "p.json"
+    proj.write_text(json.dumps(_feedback_doc(type="impulse", level_db=0.0)))
+    minihost.render_project(proj)
+    y, _ = audio_io.read_audio(str(tmp_path / "out.wav"), as_=np.ndarray)
+    assert y.shape == (2, 4800)
+    for ch in y:
+        assert np.flatnonzero(ch).tolist() == [0, 1000, 2000, 3000, 4000]
+        np.testing.assert_allclose(ch[::1000], [1.0, 0.5, 0.25, 0.125, 0.0625])
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        {"type": "impulse", "level_db": 0.0, "repeat_seconds": 0.03},
+        {"type": "sine", "freq": 440.0},
+        {"type": "noise", "seed": 9},
+        {"type": "sweep", "f0": 100.0, "f1": 10000.0, "length_seconds": 0.05},
+    ],
+)
+@skip_if_no_desktop
+def test_feedback_and_signals_match_desktop(tmp_path, signal):
+    ((py, cpp),) = _render_both(tmp_path, _feedback_doc(**signal), ["out.wav"])
+    assert py.shape == cpp.shape
+    assert np.abs(py).max() > 0.01
+    assert np.array_equal(py, cpp)
+
+
+@pytest.mark.parametrize(
+    "node, message",
+    [
+        ({"id": "d", "kind": "delay", "channels": 2}, "samples"),
+        ({"id": "d", "kind": "delay", "channels": 2, "samples": -1}, "samples"),
+        ({"id": "sig", "kind": "test_signal", "type": "chirp"}, "type"),
+        ({"id": "sig", "kind": "test_signal", "level_db": 3.0}, "level_db"),
+        ({"id": "sig", "kind": "test_signal", "seed": -2}, "seed"),
+    ],
+)
+def test_bad_delay_and_signal_fields_are_rejected(tmp_path, node, message):
+    doc = _feedback_doc(type="impulse")
+    doc["nodes"] = [node if n["id"] == node["id"] else n for n in doc["nodes"]]
+    proj = tmp_path / "p.json"
+    proj.write_text(json.dumps(doc))
+    with pytest.raises(minihost.ProjectError, match=message):
+        minihost.render_project(proj)
+
+
+def test_cycle_without_long_delay_is_a_project_error(tmp_path):
+    doc = _feedback_doc(type="impulse")
+    doc["nodes"][2]["samples"] = 100  # shorter than block_size 256
+    proj = tmp_path / "p.json"
+    proj.write_text(json.dumps(doc))
+    with pytest.raises(minihost.ProjectError, match="delay of at least 256"):
+        minihost.render_project(proj)
+
+
+@skip_if_no_desktop
+def test_desktop_save_keeps_delay_and_signal(tmp_path):
+    proj = tmp_path / "p.json"
+    signal = {
+        "type": "sweep",
+        "level_db": -3.0,
+        "freq": 500.0,
+        "f0": 30.0,
+        "f1": 9000.0,
+        "length_seconds": 2.5,
+        "repeat_seconds": 3.0,
+        "seed": 4000000000,
+    }
+    proj.write_text(json.dumps(_feedback_doc(**signal)))
+    res = subprocess.run(
+        [str(DESKTOP_BIN), f"--save-roundtrip={proj}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    saved = {
+        n["id"]: n
+        for n in json.loads((tmp_path / "p.resaved.json").read_text())["nodes"]
+    }
+    assert saved["d"] == {"id": "d", "kind": "delay", "channels": 2, "samples": 1000}
+    assert saved["sig"] == {"id": "sig", "kind": "test_signal", "channels": 2, **signal}

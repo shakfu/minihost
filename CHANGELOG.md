@@ -4,6 +4,24 @@
 
 ### Added
 
+- Graph (C ABI 2.12.0): `delay` and `test_signal` nodes, in project files, the desktop app (Add Delay, Add Test Signal) and `PluginGraph` (`add_delay`, `add_signal`). A delay of at least `block_size` samples may close a cycle, so a graph can hold a feedback loop. The graph rejected every cycle before. A shorter delay is an ordinary node. Latency compensation does not count a delay, since it would delay the parallel dry path to match. Non-finite and denormal-range input is stored as 0, so a NaN cannot circulate in a loop. A test signal is a sine, white noise, an exponential sweep or an impulse, optionally repeating. A project can now be rendered with no input file. Both are implemented once in `mh_graph`, so the desktop and `minihost.render_project` render them identically. Design: `docs/dev/new_nodes.md`.
+
+  ```json
+  {"id": "echo", "kind": "delay", "channels": 2, "samples": 12000}
+  {"id": "sweep", "kind": "test_signal", "channels": 2, "type": "sweep",
+   "level_db": -6.0, "f0": 20.0, "f1": 20000.0, "length_seconds": 10.0}
+  ```
+
+- Graph (C ABI 2.12.0): `midi_channel_map` (`map`: an output channel per input channel, -1 drops) and `midi_cc_map` (`src_cc` -> `dst_cc`, value scaled to `out_min..out_max`; min above max inverts) MIDI processors. `midi_filter` could only mask channels, so one controller could not drive several channels of a multitimbral instrument. They need new entry points, `mh_graph_add_midi_processor_ex` and `mh_graph_set_midi_processor_params_ex`. `MH_MidiProcessorParams` is passed by value, so appending fields to it would have broken compiled callers. Python's `add_midi_processor` takes ops 3 and 4.
+
+- Desktop: `device_output` has `protect`, on by default. In Live, a device output holding a NaN or infinity is muted for that chunk, and the device sum is clipped to +-1. The status bar counts the mutes. Feedback loops through a `delay` can grow without bound, and a plugin can emit NaN. Offline renders are unchanged, and a project with no `device_output` (output 0 to the speakers) is not protected.
+
+- Desktop: live-only `scope` (`channels`, `window_ms`) and `midi_monitor` nodes. A scope draws min/max bins of its input in its node box. A MIDI monitor shows its event count and latest event; double-click lists the last 256 events with transport times. Both are discarded in offline renders, including `minihost.render_project`. `--live-selftest` writes what they queued to `<project>.scope.txt` and `<project>.monitor.txt`, and prints `protect_mutes=<n>`.
+
+- Desktop: visual nodes. A node kind can declare a default view size in the registry (`NodeKindEntry::visual_size`). The canvas then draws it at that size and paints its view in the body. Dragging the bottom-right corner resizes it, as one undo step. `scope` is the first, at 320x180 px; its waveform had about 134x23 px in a standard 150x64 node. A resized node's size is saved in `layout` as `w` and `h`, next to `x` and `y`. It survives moves and copy/paste; files without it load unchanged. A size flag on the node was chosen over a separate node category, so the file format, the Python loader and chains need no new type. Double-clicking a scope opens it in a resizable window, which stays readable when the canvas is zoomed out.
+
+- Tests: `--canvas-script` has `scope`, which feeds bins through the code Live's timer uses, and `view`, which returns the zoom and offset so a test can find a node in a `snapshot`. `tests/test_desktop_canvas.py` checks the scope's drawing in the PNG: rows per channel, height by level, clamping, newest bin on the right, and the 128-bin window.
+
 - CLAP plugins open, scan and process like VST3, AU and LV2 (`.clap`, format `"CLAP"`). JUCE has no CLAP host, so `projects/libminihost/minihost_clap.cpp` implements one as a `juce::AudioPluginFormat`. Chains, graphs, state, name lookup and the CLIs then work unchanged, with no second code path. Supported: audio and note ports (MIDI and CLAP note dialects), parameters, state, latency, tail, transport and render mode. Not supported: note expressions, per-voice modulation and port reconfiguration. A plugin that reports a new latency is deactivated and reactivated on the plugin thread, as CLAP requires, so its DSP state resets. The CLAP SDK 1.2.10 headers are vendored in `projects/clap/`.
 
 - Desktop: CLAP plugins appear in the plugin library (in-process and out-of-process scans, `--scan-format=CLAP`) and the file choosers, and open native editor windows on macOS. On Windows and Linux a CLAP plugin opens without its editor: embedding there is unwritten, not tested. A `.clap` holding several plugins opens the chosen one through its descriptor, as an AudioUnit does, since the path alone names the first. The desktop app owns its plugins on the main thread, so CLAP requests (restart, latency, `on_main_thread`) are now serviced on the thread that created each plugin, woken through JUCE's message queue.
@@ -15,6 +33,10 @@
 - CI: the `integration` job runs on Windows too, with the VST3 and CLAP fixtures. Windows built the library but ran no plugin-hosting test, so the CLAP adapter's Windows paths had never executed.
 
 - Tests: CLAP builds of `MinihostTestFx` and `MinihostTestSynth` (`make fixtures`). They keep the VST3 fixtures' parameter contract and add two read-only parameters that report the transport they saw. `tests/test_clap.py` runs against them; CI sets `MINIHOST_TEST_CLAP_FX` and `MINIHOST_TEST_CLAP_SYNTH`.
+
+### Fixed
+
+- Desktop: Live asks the audio device for the project's sample rate. It used to keep whatever rate the device opened at, so a 48 kHz project on a 44.1 kHz device played about 8% slow and flat. The mismatch was reported but not fixed. The rate is not saved as the user's device choice. A device that does not offer the rate keeps its own, and the mismatch warning remains.
 
 ## [0.12.0]
 

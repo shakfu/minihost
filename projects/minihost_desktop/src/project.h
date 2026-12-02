@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <array>
+
 #include "minihost.h"
 #include "minihost_graph_v2.hpp"
 
@@ -143,6 +145,9 @@ struct DeviceOutputNodeSpec {
     juce::String id;
     int          channels    = 2;
     juce::String device_name;     // empty = engine's current device
+    // Live: a chunk holding a non-finite sample is muted, and the device
+    // sum is clipped to +-1 (docs/dev/new_nodes.md).
+    bool         protect     = true;
 };
 
 // Routes the system audio input device (microphone, line-in, audio
@@ -215,6 +220,44 @@ struct PickChannelNodeSpec {
 struct MergeChannelsNodeSpec {
     juce::String id;
     int          out_channels = 2;
+};
+
+// Live-only waveform view. Graph-wise an output node, like a meter;
+// discarded offline. The canvas draws the last 128 min/max bins, each
+// window_ms / 128 long.
+struct ScopeNodeSpec {
+    juce::String id;
+    int          channels  = 2;
+    double       window_ms = 50.0;
+};
+
+// Live-only MIDI event view. Graph-wise a MIDI output node that no
+// device or file receives; discarded offline.
+struct MidiMonitorNodeSpec {
+    juce::String id;
+};
+
+// Delays its input by `samples` (MH_NODE_DELAY). A delay of at least
+// block_size samples may close a feedback loop (docs/dev/new_nodes.md).
+struct DelayNodeSpec {
+    juce::String id;
+    int          channels = 2;
+    int          samples  = 0;
+};
+
+// A test signal source (MH_NODE_SIGNAL); fields as MH_SignalParams.
+// `type` is "sine", "noise", "sweep" or "impulse".
+struct TestSignalNodeSpec {
+    juce::String id;
+    int          channels       = 2;
+    juce::String type           = "sine";
+    double       level_db       = -12.0;
+    double       freq           = 1000.0;
+    double       f0             = 20.0;
+    double       f1             = 20000.0;
+    double       length_seconds = 10.0;
+    double       repeat_seconds = 0.0;
+    juce::int64  seed           = 1;
 };
 
 // Emits an audio click on each beat driven by LiveEngine's transport
@@ -308,6 +351,23 @@ struct MidiVelocityCurveNodeSpec {
     float        gamma = 1.0f;
 };
 
+// MIDI_PROCESSOR, op CHANNEL_MAP: map[i] is the output channel (0..15) for
+// input channel i, or -1 to drop it.
+struct MidiChannelMapNodeSpec {
+    juce::String       id;
+    std::array<int, 16> map { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+};
+
+// MIDI_PROCESSOR, op CC_MAP: CC src_cc becomes dst_cc, its value scaled
+// from 0..127 to out_min..out_max.
+struct MidiCcMapNodeSpec {
+    juce::String id;
+    int          src_cc  = 1;
+    int          dst_cc  = 1;
+    int          out_min = 0;
+    int          out_max = 127;
+};
+
 // MIDI merge: fans `num_inputs` MIDI source streams into one
 // downstream consumer, sorted by sample_offset (stable across
 // ports). The canonical fan-in primitive for MIDI; pairs with the
@@ -337,7 +397,9 @@ struct EdgeSpec {
     EdgeKind     kind     = EdgeKind::Audio;
 };
 
-struct NodePosition { float x = 0.0f; float y = 0.0f; };
+// A node's place on the canvas. w and h are set only for a visual node
+// the user resized; 0 means the kind's default size.
+struct NodePosition { float x = 0.0f; float y = 0.0f; float w = 0.0f; float h = 0.0f; };
 
 // A saved subgraph in the project (docs/dev/chains.md). Its nodes are
 // ordinary nodes whose ids start with "<id>/"; this holds what they do not:
@@ -380,6 +442,8 @@ struct ProjectDocument {
     std::vector<DeviceInputNodeSpec>  device_inputs;
     std::vector<DeviceOutputNodeSpec> device_outputs;
     std::vector<MeterNodeSpec>        meters;
+    std::vector<ScopeNodeSpec>        scopes;
+    std::vector<MidiMonitorNodeSpec>  midi_monitors;
     std::vector<GainNodeSpec>            gains;
     std::vector<BusNodeSpec>             buses;
     std::vector<AudioPortNodeSpec>       audio_inlets;
@@ -389,11 +453,15 @@ struct ProjectDocument {
     std::vector<PickChannelNodeSpec>     pick_channels;
     std::vector<MergeChannelsNodeSpec>   merge_channels;
     std::vector<MetronomeNodeSpec>       metronomes;
+    std::vector<DelayNodeSpec>           delays;
+    std::vector<TestSignalNodeSpec>      test_signals;
     std::vector<MidiClockNodeSpec>       midi_clocks;
     std::vector<SequencerNodeSpec>       sequencers;
     std::vector<MidiFilterNodeSpec>        midi_filters;
     std::vector<MidiTransposeNodeSpec>     midi_transposes;
     std::vector<MidiVelocityCurveNodeSpec> midi_velocity_curves;
+    std::vector<MidiChannelMapNodeSpec>    midi_channel_maps;
+    std::vector<MidiCcMapNodeSpec>         midi_cc_maps;
     std::vector<MidiMergeNodeSpec>         midi_merges;
     std::vector<EdgeSpec>             edges;
     std::vector<AutomationLane>       automation;
@@ -525,6 +593,45 @@ struct LoadedProject {
     // allocations; std::atomic<float> on the target platforms here
     // is lock-free).
     void updateMeters(float* const* const* out_buffers, int nframes);
+
+    // -- Scopes and MIDI monitors (live-only views) -- //
+    // Each scope reduces its input to min/max bins of bin_frames frames
+    // and queues them for the GUI. The audio thread writes, the GUI
+    // drains; a full queue drops new bins.
+    struct ScopeState {
+        static constexpr int kCapacity = 4096;   // bins
+        ScopeState(int channels, int bin_frames);
+        int                channels;
+        int                bin_frames;
+        int                filled = 0;           // frames in the open bin
+        std::vector<float> lo, hi;               // open bin, per channel
+        juce::AbstractFifo fifo { kCapacity };
+        std::vector<float> bins;                 // kCapacity * channels * 2: lo, hi
+    };
+    std::vector<std::unique_ptr<ScopeState>> scope_states;      // doc.scopes order
+    std::vector<int>                         scope_buffer_indices;
+
+    // Queues every scope's samples. Audio thread; no locks or allocation.
+    void updateScopes(float* const* const* out_buffers, int nframes);
+
+    struct MonitorEvent {
+        long long     frame;      // transport position of the event
+        unsigned char status, data1, data2;
+    };
+    struct MonitorState {
+        static constexpr int kCapacity = 1024;
+        juce::AbstractFifo        fifo { kCapacity };
+        std::vector<MonitorEvent> events = std::vector<MonitorEvent>(kCapacity);
+        std::atomic<long long>    total { 0 };   // events seen, dropped included
+    };
+    std::vector<std::unique_ptr<MonitorState>> monitor_states;  // doc.midi_monitors order
+    std::vector<MH_NodeId>                     monitor_node_ids;
+    std::vector<MH_MidiEvent>                  monitor_scratch
+        = std::vector<MH_MidiEvent>(MH_GRAPH_MIDI_OUTPUT_CAPACITY);
+
+    // Queues the events each monitor received in the last render_block,
+    // stamped from transport position `pos`. Audio thread.
+    void updateMonitors(long long pos);
 
     // -- Metronome support -- //
     // For each MetronomeNodeSpec, the index into the graph's audio

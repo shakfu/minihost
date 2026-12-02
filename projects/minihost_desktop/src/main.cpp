@@ -50,7 +50,11 @@
 //       callback size. --live-device-input=<wav> feeds the file to the
 //       device_input nodes and sets the take length to its length.
 //       --live-restart plays the second take right after Stop, with no
-//       callback between them. Driven by tests/test_desktop_live.py.
+//       callback between them. Prints "protect_mutes=<n>", the chunks a
+//       protected device_output muted. Writes what midi_monitor nodes
+//       queued to <project>.monitor.txt ("id frame status data1 data2",
+//       then "id total n") and, per scope, "id bins bin_frames min max" to
+//       <project>.scope.txt. Driven by tests/test_desktop_live.py.
 //
 //   minihost_desktop --live-state-selftest=<project.json>
 //       Headless check that a parameter written to a running plugin is
@@ -3029,6 +3033,47 @@ private:
             }
             if (!lp->midi_output_node_ids.empty())
                 artifactFile(doc, project_file, ".midi.txt").replaceWithText(midi_log);
+            std::printf("protect_mutes=%u\n", (unsigned) engine.protectMuteCount());
+            // What the GUI would drain from each monitor and scope.
+            if (!lp->monitor_states.empty())
+            {
+                juce::String log;
+                for (size_t k = 0; k < lp->monitor_states.size(); ++k)
+                {
+                    auto& st = *lp->monitor_states[k];
+                    const auto& id = lp->doc.midi_monitors[k].id;
+                    const auto r = st.fifo.read(st.fifo.getNumReady());
+                    r.forEach([&](int i) {
+                        const auto& e = st.events[(size_t) i];
+                        log << id << " " << e.frame << " " << (int) e.status << " "
+                            << (int) e.data1 << " " << (int) e.data2 << "\n";
+                    });
+                    log << id << " total " << st.total.load() << "\n";
+                }
+                artifactFile(doc, project_file, ".monitor.txt").replaceWithText(log);
+            }
+            if (!lp->scope_states.empty())
+            {
+                juce::String log;
+                for (size_t k = 0; k < lp->scope_states.size(); ++k)
+                {
+                    auto& st = *lp->scope_states[k];
+                    float lo = 0.0f, hi = 0.0f;
+                    int bins = 0;
+                    const auto r = st.fifo.read(st.fifo.getNumReady());
+                    r.forEach([&](int i) {
+                        for (int c = 0; c < st.channels; ++c)
+                        {
+                            lo = std::min(lo, st.bins[((size_t) i * (size_t) st.channels + (size_t) c) * 2]);
+                            hi = std::max(hi, st.bins[((size_t) i * (size_t) st.channels + (size_t) c) * 2 + 1]);
+                        }
+                        ++bins;
+                    });
+                    log << lp->doc.scopes[k].id << " " << bins << " " << st.bin_frames
+                        << " " << lo << " " << hi << "\n";
+                }
+                artifactFile(doc, project_file, ".scope.txt").replaceWithText(log);
+            }
             engine.stop();
             const auto out = artifactFile(doc, project_file, ".device.wav");
             char werr[256] = {0};

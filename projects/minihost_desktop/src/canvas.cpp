@@ -63,6 +63,98 @@ juce::String idStem(const juce::String& id, const juce::String& fallback)
     return stem.isEmpty() ? fallback : stem;
 }
 
+// One MIDI event as a line of the monitor: time, kind, channel, data.
+juce::String describeMidi(const project::LoadedProject::MonitorEvent& e, double sr)
+{
+    const int hi = e.status & 0xF0;
+    const juce::String ch = "ch" + juce::String((e.status & 0x0F) + 1) + " ";
+    juce::String what;
+    switch (hi)
+    {
+    case 0x80: what = "note off " + ch + juce::String(e.data1) + " v" + juce::String(e.data2); break;
+    case 0x90: what = (e.data2 > 0 ? "note on  " : "note off ") + ch
+                    + juce::String(e.data1) + " v" + juce::String(e.data2); break;
+    case 0xA0: what = "poly AT  " + ch + juce::String(e.data1) + " " + juce::String(e.data2); break;
+    case 0xB0: what = "CC       " + ch + "#" + juce::String(e.data1) + " = " + juce::String(e.data2); break;
+    case 0xC0: what = "program  " + ch + juce::String(e.data1); break;
+    case 0xD0: what = "chan AT  " + ch + juce::String(e.data1); break;
+    case 0xE0: what = "bend     " + ch + juce::String(((e.data2 << 7) | e.data1) - 8192); break;
+    default:   what = "system   0x" + juce::String::toHexString((int) e.status).toUpperCase(); break;
+    }
+    return juce::String((double) e.frame / std::max(1.0, sr), 3) + " s  " + what;
+}
+
+class MidiMonitorWindow : public juce::DocumentWindow, private juce::Timer
+{
+public:
+    MidiMonitorWindow(const juce::String& id, std::function<juce::String()> text)
+        : juce::DocumentWindow("MIDI monitor: " + id, juce::Colour(0xff1e2024),
+                               juce::DocumentWindow::closeButton),
+          text_(std::move(text))
+    {
+        editor_.setMultiLine(true);
+        editor_.setReadOnly(true);
+        editor_.setFont(juce::Font(juce::FontOptions(
+            juce::Font::getDefaultMonospacedFontName(), 12.0f, juce::Font::plain)));
+        setUsingNativeTitleBar(true);
+        setContentNonOwned(&editor_, false);
+        setResizable(true, false);
+        centreWithSize(380, 420);
+        refresh();
+        startTimerHz(10);
+    }
+    ~MidiMonitorWindow() override { clearContentComponent(); }
+    void closeButtonPressed() override { setVisible(false); }
+
+private:
+    void timerCallback() override { if (isVisible()) refresh(); }
+    void refresh()
+    {
+        auto t = text_();
+        if (t == last_) return;
+        last_ = t;
+        editor_.setText(t, false);
+        editor_.moveCaretToEnd();
+    }
+    juce::TextEditor               editor_;
+    std::function<juce::String()>  text_;
+    juce::String                   last_;
+};
+
+// A scope's view at any size. The canvas owns the data; this repaints it.
+class ScopeWindow : public juce::DocumentWindow, private juce::Timer
+{
+public:
+    using Painter = std::function<void(juce::Graphics&, juce::Rectangle<float>)>;
+    ScopeWindow(const juce::String& id, Painter paint)
+        : juce::DocumentWindow("Scope: " + id, juce::Colour(0xff1e2024),
+                               juce::DocumentWindow::closeButton),
+          view_(std::move(paint))
+    {
+        setUsingNativeTitleBar(true);
+        setContentNonOwned(&view_, false);
+        setResizable(true, false);
+        centreWithSize(640, 320);
+        startTimerHz(30);
+    }
+    ~ScopeWindow() override { clearContentComponent(); }
+    void closeButtonPressed() override { setVisible(false); }
+
+private:
+    struct View : juce::Component
+    {
+        explicit View(Painter p) : paint_fn(std::move(p)) {}
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(juce::Colour(0xff1e2024));
+            paint_fn(g, getLocalBounds().toFloat().reduced(8.0f));
+        }
+        Painter paint_fn;
+    };
+    void timerCallback() override { if (isVisible()) view_.repaint(); }
+    View view_;
+};
+
 } // namespace
 
 // Invisible stand-in for one painted node: a focusable, accessible child
@@ -223,7 +315,19 @@ void CanvasComponent::rebuildLayout()
             const int slots = n.num_input_ports + (n.midi_in ? 1 : 0);
             n.bounds = juce::Rectangle<float>(
                 0, 0, kNodeWidth,
-                std::max(kNodeHeight, kHeaderHeight + kPortPitch * (float) slots + 6.0f));
+                std::max(minNodeHeight(n.kind), kHeaderHeight + kPortPitch * (float) slots + 6.0f));
+            if (entry.visual_size.x > 0.0f)
+            {
+                // The saved size, else the kind's default; never below the
+                // minimum or the height the ports need.
+                n.visual = true;
+                auto size = entry.visual_size;
+                if (auto it = doc_->layout.find(n.id.toStdString());
+                    it != doc_->layout.end() && it->second.w > 0.0f && it->second.h > 0.0f)
+                    size = { it->second.w, it->second.h };
+                n.bounds.setSize(std::max(kVisualMinWidth, size.x),
+                                 std::max(minVisualHeight(n), size.y));
+            }
             nodes_.push_back(std::move(n));
         }
     }
@@ -289,8 +393,8 @@ void CanvasComponent::rebuildLayout()
     if (add_at_.has_value())
     {
         for (int k = 0; k < fresh.size(); ++k)
-            doc_->layout[fresh[k].toStdString()] = project::NodePosition{
-                add_at_->x + 24.0f * (float) k, add_at_->y + 24.0f * (float) k };
+            storePosition(fresh[k], { add_at_->x + 24.0f * (float) k,
+                                      add_at_->y + 24.0f * (float) k });
         add_at_.reset();
     }
     if (adopting_ && scope_.isNotEmpty())
@@ -674,8 +778,11 @@ void CanvasComponent::paint(juce::Graphics& g)
         g.drawFittedText(subtitleOf(n.id), sub_area.toNearestInt(),
                          juce::Justification::centredLeft, 1, 0.85f);
 
-        if (n.kind == "meter")     paintMeter(g, n);
-        if (n.kind == "sequencer") paintSequencerSteps(g, n);
+        if (n.kind == "meter")        paintMeter(g, n);
+        if (n.kind == "sequencer")    paintSequencerSteps(g, n);
+        if (n.kind == "scope")        paintScope(g, n);
+        if (n.kind == "midi_monitor") paintMonitor(g, n);
+        if (n.visual)                 paintResizeHandle(g, n);
 
         juce::Colour act_col;
         juce::String act_tag;
@@ -844,6 +951,140 @@ void CanvasComponent::feedMeter(const juce::String& id, int channel, float peak,
         m.hold_at[c] = now;
     }
     if (peak >= 1.0f) m.clip = true;
+}
+
+float CanvasComponent::minNodeHeight(const juce::String& kind)
+{
+    if (kind == "midi_monitor") return 56.0f;
+    return kNodeHeight;
+}
+
+void CanvasComponent::feedScope(const juce::String& id, int channels, const float* bin)
+{
+    auto& v = scopes_[id];
+    if (v.channels != channels)
+        v = ScopeView{ channels,
+                       std::vector<float>((size_t) kScopeBins * (size_t) channels * 2, 0.0f),
+                       0, 0 };
+    std::copy_n(bin, channels * 2, v.bins.data() + (size_t) v.head * (size_t) channels * 2);
+    v.head  = (v.head + 1) % kScopeBins;
+    v.count = std::min(v.count + 1, kScopeBins);
+}
+
+void CanvasComponent::paintScope(juce::Graphics& g, const NodeLayout& n) const
+{
+    // Below the subtitle, clear of the resize handle.
+    drawScopeView(g, n.bounds.withTrimmedTop(kHeaderHeight + 15.0f)
+                             .withTrimmedBottom(kResizeHandle - 4.0f).reduced(8.0f, 4.0f),
+                  n.id);
+}
+
+void CanvasComponent::drawScopeView(juce::Graphics& g, juce::Rectangle<float> area,
+                                    const juce::String& id) const
+{
+    g.setColour(kWell);
+    g.fillRect(area);
+    const auto it = scopes_.find(id);
+    if (it != scopes_.end() && it->second.count > 0)
+    {
+        const auto& v  = it->second;
+        const float row = area.getHeight() / (float) std::max(1, v.channels);
+        const float dx  = area.getWidth() / (float) kScopeBins;
+        g.setColour(juce::Colour(0xff3aa84a));
+        for (int b = 0; b < v.count; ++b)
+        {
+            // Oldest bin on the left; the newest is at the right edge.
+            const int idx = (v.head - v.count + b + kScopeBins) % kScopeBins;
+            const float x = area.getRight() - dx * (float) (v.count - b);
+            for (int c = 0; c < v.channels; ++c)
+            {
+                const float* p  = v.bins.data() + ((size_t) idx * (size_t) v.channels + (size_t) c) * 2;
+                const float mid = area.getY() + row * ((float) c + 0.5f);
+                const float lo  = juce::jlimit(-1.0f, 1.0f, p[0]);
+                const float hi  = juce::jlimit(-1.0f, 1.0f, p[1]);
+                const float y0  = mid - hi * row * 0.5f;
+                const float y1  = mid - lo * row * 0.5f;
+                g.fillRect(x, y0, std::max(1.0f, dx), std::max(1.0f, y1 - y0));
+            }
+        }
+    }
+    g.setColour(juce::Colour(0xff4a4d55));
+    g.drawRect(area, 1.0f);
+}
+
+void CanvasComponent::paintMonitor(juce::Graphics& g, const NodeLayout& n) const
+{
+    const auto it = monitors_.find(n.id);
+    if (it == monitors_.end() || it->second.lines.isEmpty()) return;
+    const auto line = n.bounds.reduced(10.0f, 4.0f).removeFromBottom(12.0f);
+    g.setColour(kSubtitle);
+    g.setFont(juce::FontOptions(10.0f));
+    g.drawText(juce::String(it->second.total) + ": "
+                   + it->second.lines[it->second.lines.size() - 1].fromFirstOccurrenceOf("s  ", false, false),
+               line, juce::Justification::centredLeft, true);
+}
+
+juce::String CanvasComponent::monitorText(const juce::String& id) const
+{
+    const auto it = monitors_.find(id);
+    if (it == monitors_.end()) return "No events yet. Events appear while Live runs.";
+    return juce::String(it->second.total) + " events\n\n"
+         + it->second.lines.joinIntoString("\n");
+}
+
+int CanvasComponent::hitTestResizeHandle(juce::Point<float> p) const
+{
+    for (int i = (int) nodes_.size() - 1; i >= 0; --i)
+    {
+        const auto& n = nodes_[(size_t) i];
+        if (!n.shown) continue;
+        if (n.visual && resizeHandle(n).contains(p)) return i;
+        if (n.bounds.contains(p)) return -1;   // covered by a node on top
+    }
+    return -1;
+}
+
+float CanvasComponent::minVisualHeight(const NodeLayout& n) const
+{
+    const int slots = n.num_input_ports + (n.midi_in ? 1 : 0);
+    return std::max(kVisualMinHeight, kHeaderHeight + kPortPitch * (float) slots + 6.0f);
+}
+
+void CanvasComponent::paintResizeHandle(juce::Graphics& g, const NodeLayout& n) const
+{
+    // Two diagonal strokes in the corner.
+    const auto r = resizeHandle(n).reduced(3.0f);
+    g.setColour(kSubtitle.withAlpha(0.6f));
+    for (float k : { 0.0f, 0.5f })
+        g.drawLine(r.getX() + r.getWidth() * k, r.getBottom(),
+                   r.getRight(), r.getY() + r.getHeight() * k, 1.2f);
+}
+
+void CanvasComponent::storePosition(const juce::String& id, juce::Point<float> p)
+{
+    auto& pos = doc_->layout[id.toStdString()];
+    pos.x = p.x;
+    pos.y = p.y;
+}
+
+void CanvasComponent::openScopeWindow(const juce::String& id)
+{
+    auto& w = node_windows_[id];
+    if (w == nullptr)
+        w = std::make_unique<ScopeWindow>(id, [this, id](juce::Graphics& g, juce::Rectangle<float> a) {
+            drawScopeView(g, a, id);
+        });
+    w->setVisible(true);
+    w->toFront(true);
+}
+
+void CanvasComponent::openMonitorWindow(const juce::String& id)
+{
+    auto& w = node_windows_[id];
+    if (w == nullptr)
+        w = std::make_unique<MidiMonitorWindow>(id, [this, id] { return monitorText(id); });
+    w->setVisible(true);
+    w->toFront(true);
 }
 
 void CanvasComponent::paintMeter(juce::Graphics& g, const NodeLayout& n) const
@@ -1230,6 +1471,23 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
         }
     }
 
+    // A visual node's corner -- resize it.
+    if (doc_ != nullptr)
+    {
+        const int rh = hitTestResizeHandle(p);
+        if (rh >= 0)
+        {
+            selectOnly(nodes_[(size_t) rh].id);
+            selected_edge_ = -1;
+            drag_kind_     = DragKind::Resizing;
+            resize_node_   = rh;
+            drag_start_    = p;
+            resize_start_  = nodes_[(size_t) rh].bounds;
+            repaint();
+            return;
+        }
+    }
+
     // Node body -- select, then move the selection.
     const int hit = hitTestNode(p);
     if (hit >= 0)
@@ -1303,6 +1561,22 @@ void CanvasComponent::mouseDrag(const juce::MouseEvent& e)
         offset_ = pan_start_offset_ + e.getOffsetFromDragStart().toFloat();
         repaint();
     }
+    else if (drag_kind_ == DragKind::Resizing && resize_node_ >= 0)
+    {
+        auto& n = nodes_[(size_t) resize_node_];
+        const auto d = p - drag_start_;
+        n.bounds.setSize(std::max(kVisualMinWidth, resize_start_.getWidth() + d.x),
+                         std::max(minVisualHeight(n), resize_start_.getHeight() + d.y));
+        syncProxies();
+        repaint();
+    }
+}
+
+void CanvasComponent::mouseMove(const juce::MouseEvent& e)
+{
+    setMouseCursor(hitTestResizeHandle(toCanvas(e.position)) >= 0
+                       ? juce::MouseCursor::BottomRightCornerResizeCursor
+                       : juce::MouseCursor::NormalCursor);
 }
 
 void CanvasComponent::mouseUp(const juce::MouseEvent& e)
@@ -1322,8 +1596,7 @@ void CanvasComponent::mouseUp(const juce::MouseEvent& e)
             for (const auto& [i, pos] : move_start_)
             {
                 const auto& n = nodes_[(size_t) i];
-                doc_->layout[n.id.toStdString()]
-                    = project::NodePosition{ n.bounds.getX(), n.bounds.getY() };
+                storePosition(n.id, n.bounds.getPosition());
             }
             if (target >= 0)
                 insertOnEdge(move_start_[0].first, target);
@@ -1340,8 +1613,22 @@ void CanvasComponent::mouseUp(const juce::MouseEvent& e)
         if (dst_idx >= 0 && dst_idx != connect_from_node_)
             addEdgeToDoc(connect_from_node_, dst_idx, dst_port);
     }
+    else if (drag_kind_ == DragKind::Resizing && resize_node_ >= 0 && doc_ != nullptr)
+    {
+        // One undo step, and only if the size changed.
+        const auto& b = nodes_[(size_t) resize_node_].bounds;
+        if (b.getWidth() != resize_start_.getWidth()
+            || b.getHeight() != resize_start_.getHeight())
+        {
+            UndoGroup group(*this);
+            recordUndo();
+            doc_->layout[nodes_[(size_t) resize_node_].id.toStdString()]
+                = project::NodePosition{ b.getX(), b.getY(), b.getWidth(), b.getHeight() };
+        }
+    }
     drag_kind_         = DragKind::None;
     dragging_node_     = -1;
+    resize_node_       = -1;
     connect_from_node_ = -1;
     insert_target_     = -1;
     move_start_.clear();
@@ -1363,6 +1650,10 @@ void CanvasComponent::mouseDoubleClick(const juce::MouseEvent& e)
     selectOnly(nodes_[(size_t) hit].id);
     if (nodes_[(size_t) hit].kind == "plugin")     openEditorFor(nodes_[(size_t) hit].id);
     else if (nodes_[(size_t) hit].kind == "chain") openChain(nodes_[(size_t) hit].id);
+    else if (nodes_[(size_t) hit].kind == "midi_monitor")
+        openMonitorWindow(nodes_[(size_t) hit].id);
+    else if (nodes_[(size_t) hit].kind == "scope")
+        openScopeWindow(nodes_[(size_t) hit].id);
     else if (on_show_properties_)                   on_show_properties_();
 }
 
@@ -1453,7 +1744,7 @@ void CanvasComponent::nudgeSelection(juce::Point<float> delta)
         if (i < 0) continue;
         auto& b = nodes_[(size_t) i].bounds;
         b.translate(delta.x, delta.y);
-        doc_->layout[id.toStdString()] = project::NodePosition{ b.getX(), b.getY() };
+        storePosition(id, b.getPosition());
     }
     syncProxies();
     repaint();
@@ -1564,8 +1855,16 @@ void CanvasComponent::copySelection()
         else v = serializeNode(i);
         if (v.isVoid()) continue;
         c.nodes.add(v);
-        const auto pos = nodes_[(size_t) i].bounds.getPosition();
-        c.positions.add(juce::Array<juce::var>{ pos.x, pos.y });
+        // A resized visual node carries its size: [x, y, w, h].
+        const auto& nb = nodes_[(size_t) i].bounds;
+        juce::Array<juce::var> pos{ nb.getX(), nb.getY() };
+        if (auto it = doc_->layout.find(nodes_[(size_t) i].id.toStdString());
+            it != doc_->layout.end() && it->second.w > 0.0f)
+        {
+            pos.add(it->second.w);
+            pos.add(it->second.h);
+        }
+        c.positions.add(pos);
     }
     // A selected box's pins count as selected.
     auto copied = [this](const juce::String& id) {
@@ -1660,7 +1959,9 @@ void CanvasComponent::paste(std::optional<juce::Point<float>> at)
         }
         renamed[old_id] = new_id;
         pasted.add(new_id);
-        doc_->layout[new_id.toStdString()] = project::NodePosition{ at.x, at.y };
+        doc_->layout[new_id.toStdString()] = pos.size() >= 4
+            ? project::NodePosition{ at.x, at.y, (float) pos[2], (float) pos[3] }
+            : project::NodePosition{ at.x, at.y };
     }
     // Edge ends inside a copied chain follow the chain's new id.
     auto map_id = [&](const juce::String& id) -> juce::String {
@@ -2398,7 +2699,7 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         const int target = insertTargetFor(i);
         UndoGroup group(*this);
         recordUndo();
-        doc_->layout[nodes_[(size_t) i].id.toStdString()] = project::NodePosition{ to->x, to->y };
+        storePosition(nodes_[(size_t) i].id, *to);
         if (target >= 0) insertOnEdge(i, target);
         rebuildLayout();
         return true;
@@ -2423,6 +2724,13 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         return ran;
     }
     if (name == "bounds")   { result.setProperty("bounds", nodeBounds()); return true; }
+    if (name == "view")
+    {
+        // Component = canvas * zoom + offset.
+        result.setProperty("zoom", zoom_);
+        result.setProperty("offset", juce::Array<juce::var>{ offset_.x, offset_.y });
+        return true;
+    }
     if (name == "chain_save")
     {
         if (op.hasProperty("chain"))
@@ -2539,6 +2847,31 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
                 feedMeter(id, c, (float) (double) (*peaks)[c], (double) op["t"]);
         return true;
     }
+    if (name == "scope")
+    {
+        // Feeds bins as Live's timer does: "bins" is a list of
+        // [lo, hi] * channels, oldest first.
+        const auto id = op["id"].toString();
+        if (node_index(id) < 0) return false;
+        int channels = 0;
+        for (const auto& s : doc_->scopes)
+            if (s.id == id) channels = s.channels;
+        if (channels == 0) { error = id + " is not a scope"; return false; }
+        if (const auto* bins = op["bins"].getArray())
+            for (const auto& b : *bins)
+            {
+                const auto* vals = b.getArray();
+                if (vals == nullptr || vals->size() != channels * 2)
+                {
+                    error = "each bin needs " + juce::String(channels * 2) + " values";
+                    return false;
+                }
+                std::vector<float> bin;
+                for (const auto& x : *vals) bin.push_back((float) (double) x);
+                feedScope(id, channels, bin.data());
+            }
+        return true;
+    }
     if (name == "meter_state")
     {
         const auto id = op["id"].toString();
@@ -2565,6 +2898,30 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
             at = boxPinPos(nodes_[(size_t) n.box], n.slot, n.port_dir < 0);
         }
         result.setProperty("tooltip", pinTooltip(at));
+        return true;
+    }
+    if (name == "drag")
+    {
+        // A left-button drag between canvas points "from" and "to",
+        // through mouseDown, mouseDrag and mouseUp.
+        const auto* from = op["from"].getArray();
+        const auto* to   = op["to"].getArray();
+        if (from == nullptr || to == nullptr || from->size() != 2 || to->size() != 2)
+        { error = "drag needs from: [x, y] and to: [x, y]"; return false; }
+        const juce::Point<float> a((float) (double) (*from)[0], (float) (double) (*from)[1]);
+        const juce::Point<float> b((float) (double) (*to)[0],   (float) (double) (*to)[1]);
+        const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier);
+        auto src = juce::Desktop::getInstance().getMainMouseSource();
+        const auto down = a.transformedBy(viewTransform());
+        auto event = [&](juce::Point<float> canvas_pos) {
+            const auto pos = canvas_pos.transformedBy(viewTransform());
+            return juce::MouseEvent(src, pos, mods, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                    this, this, juce::Time::getCurrentTime(), down,
+                                    juce::Time::getCurrentTime(), 1, false);
+        };
+        mouseDown(event(a));
+        mouseDrag(event(b));
+        mouseUp(event(b));
         return true;
     }
     if (name == "click")
@@ -2624,6 +2981,32 @@ void CanvasComponent::timerCallback()
             auto* st = live_project_->meter_states[k].get();
             for (int c = 0; c < (int) st->held.size(); ++c)
                 feedMeter(meters[k].id, c, st->take(c), now);
+        }
+
+        // Scopes: append the queued bins to each view's ring.
+        const auto& scopes = live_project_->doc.scopes;
+        for (size_t k = 0; k < scopes.size() && k < live_project_->scope_states.size(); ++k)
+        {
+            auto& st = *live_project_->scope_states[k];
+            const auto r = st.fifo.read(st.fifo.getNumReady());
+            r.forEach([&](int index) {
+                feedScope(scopes[k].id, st.channels,
+                          st.bins.data() + (size_t) index * (size_t) st.channels * 2);
+            });
+        }
+
+        // MIDI monitors: the newest kMonitorLines events as text.
+        const auto& mons = live_project_->doc.midi_monitors;
+        const double sr  = (double) live_project_->doc.sample_rate;
+        for (size_t k = 0; k < mons.size() && k < live_project_->monitor_states.size(); ++k)
+        {
+            auto& st = *live_project_->monitor_states[k];
+            auto& v  = monitors_[mons[k].id];
+            const auto r = st.fifo.read(st.fifo.getNumReady());
+            r.forEach([&](int index) { v.lines.add(describeMidi(st.events[(size_t) index], sr)); });
+            if (v.lines.size() > kMonitorLines)
+                v.lines.removeRange(0, v.lines.size() - kMonitorLines);
+            v.total = st.total.load(std::memory_order_relaxed);
         }
     }
     // Plugin load: processing time over the real time rendered, sampled

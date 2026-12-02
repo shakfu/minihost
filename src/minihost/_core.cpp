@@ -2355,16 +2355,57 @@ public:
         return id;
     }
 
+    int add_delay(int channels, int samples) {
+        char err[256] = {0};
+        int id = mh_graph_add_delay(graph_, channels, samples,
+                                    err, sizeof(err));
+        if (id < 0)
+            throw std::runtime_error(
+                std::string("add_delay failed: ") + err);
+        return id;
+    }
+
+    int add_signal(int channels, const std::string& type, double level_db,
+                   double freq, double f0, double f1, double length_seconds,
+                   double repeat_seconds, long long seed) {
+        MH_SignalParams p{};
+        if      (type == "sine")    p.type = MH_SIGNAL_SINE;
+        else if (type == "noise")   p.type = MH_SIGNAL_NOISE;
+        else if (type == "sweep")   p.type = MH_SIGNAL_SWEEP;
+        else if (type == "impulse") p.type = MH_SIGNAL_IMPULSE;
+        else throw nb::value_error(("unknown signal type '" + type
+            + "' (expected sine, noise, sweep or impulse)").c_str());
+        if (seed < 0 || seed > 0xFFFFFFFFLL)
+            throw nb::value_error(("seed must be in [0, 4294967295], got "
+                + std::to_string(seed)).c_str());
+        p.level_db       = level_db;
+        p.freq           = freq;
+        p.f0             = f0;
+        p.f1             = f1;
+        p.length_seconds = length_seconds;
+        p.repeat_seconds = repeat_seconds;
+        p.seed           = (unsigned int) seed;
+        char err[256] = {0};
+        int id = mh_graph_add_signal(graph_, channels, &p, err, sizeof(err));
+        if (id < 0)
+            throw std::runtime_error(
+                std::string("add_signal failed: ") + err);
+        return id;
+    }
+
     // Build params from a kwargs-style dict; missing fields use C
     // defaults so callers only set what they need for their op.
-    static MH_MidiProcessorParams parse_processor_params(nb::dict p) {
-        MH_MidiProcessorParams out{};
+    static MH_MidiProcessorParamsEx parse_processor_params(nb::dict p) {
+        MH_MidiProcessorParamsEx x{};
+        auto& out = x.base;
         out.op                  = MH_MIDI_OP_FILTER;
         out.min_note            = 0;
         out.max_note            = 127;
         out.channel_mask        = 0xFFFF;
         out.transpose_semitones = 0;
         out.velocity_gamma      = 1.0f;
+        for (int i = 0; i < 16; ++i) x.channel_map[i] = i;
+        x.out_max = 127;
         // Ranges are checked by the C layer; this only rejects non-numbers,
         // which nb::cast reported as a bare std::bad_cast.
         auto num = [](nb::handle v, const std::string& k, auto& dst) {
@@ -2379,7 +2420,7 @@ public:
                 int op = 0;
                 num(item.second, k, op);
                 // Casting an int outside the enum's range is undefined.
-                if (op < MH_MIDI_OP_FILTER || op > MH_MIDI_OP_VELOCITY_CURVE)
+                if (op < MH_MIDI_OP_FILTER || op > MH_MIDI_OP_CC_MAP)
                     throw nb::value_error(
                         ("invalid MH_MidiOp " + std::to_string(op)).c_str());
                 out.op = (MH_MidiOp) op;
@@ -2389,16 +2430,28 @@ public:
             else if (k == "channel_mask")  num(item.second, k, out.channel_mask);
             else if (k == "transpose_semitones") num(item.second, k, out.transpose_semitones);
             else if (k == "velocity_gamma")      num(item.second, k, out.velocity_gamma);
+            else if (k == "src_cc")  num(item.second, k, x.src_cc);
+            else if (k == "dst_cc")  num(item.second, k, x.dst_cc);
+            else if (k == "out_min") num(item.second, k, x.out_min);
+            else if (k == "out_max") num(item.second, k, x.out_max);
+            else if (k == "channel_map") {
+                std::vector<int> m;
+                if (!nb::try_cast(item.second, m) || m.size() != 16)
+                    throw nb::value_error(
+                        ("channel_map must be a list of 16 ints, got "
+                         + std::string(nb::repr(item.second).c_str())).c_str());
+                for (int i = 0; i < 16; ++i) x.channel_map[i] = m[(size_t) i];
+            }
             else throw std::runtime_error(
                 std::string("unknown MIDI processor param: ") + k);
         }
-        return out;
+        return x;
     }
 
     int add_midi_processor(nb::dict params) {
         char err[256] = {0};
         const auto cp = parse_processor_params(params);
-        int id = mh_graph_add_midi_processor(graph_, cp,
+        int id = mh_graph_add_midi_processor_ex(graph_, &cp,
                                                 err, sizeof(err));
         if (id < 0)
             throw std::runtime_error(
@@ -2408,7 +2461,7 @@ public:
 
     void set_midi_processor_params(int node_id, nb::dict params) {
         const auto cp = parse_processor_params(params);
-        if (!mh_graph_set_midi_processor_params(graph_, node_id, cp))
+        if (!mh_graph_set_midi_processor_params_ex(graph_, node_id, &cp))
             throw std::runtime_error(
                 "set_midi_processor_params failed (bad node id or kind, "
                 "or params out of range)");
@@ -5128,14 +5181,34 @@ NB_MODULE(_core, m) {
              "Add a merge-channels node: takes out_channels separate "
              "1-channel inputs (one per port) and interleaves them "
              "into one out_channels output signal. Returns node id.")
+        .def("add_delay", &PluginGraph::add_delay,
+             nb::arg("channels"), nb::arg("samples"),
+             "Add a delay node: output is the input `samples` samples "
+             "earlier. A delay of at least max_block_size samples may "
+             "close a cycle (a feedback loop). Non-finite and tiny "
+             "(< 1e-30) input samples are stored as 0. Returns node id.")
+        .def("add_signal", &PluginGraph::add_signal,
+             nb::arg("channels"), nb::arg("type") = "sine",
+             nb::arg("level_db") = -12.0, nb::arg("freq") = 1000.0,
+             nb::arg("f0") = 20.0, nb::arg("f1") = 20000.0,
+             nb::arg("length_seconds") = 10.0,
+             nb::arg("repeat_seconds") = 0.0, nb::arg("seed") = 1,
+             "Add a test-signal source with no inputs. type: 'sine' "
+             "(freq), 'noise' (seed; uniform white), 'sweep' (f0 -> f1 "
+             "exponential over length_seconds, then silence) or "
+             "'impulse'. level_db is the peak level (<= 0 dBFS). "
+             "repeat_seconds > 0 restarts the signal periodically. All "
+             "channels are identical. Returns node id.")
         .def("add_midi_processor", &PluginGraph::add_midi_processor,
              nb::arg("params"),
              "Add a MIDI processor node. params is a dict with key "
-             "'op' (0=filter, 1=transpose, 2=velocity_curve) plus "
-             "op-specific fields: min_note/max_note/channel_mask "
-             "(filter), transpose_semitones (transpose), "
-             "velocity_gamma (velocity_curve). Defaults are "
-             "pass-through identities for fields you omit.")
+             "'op' (0=filter, 1=transpose, 2=velocity_curve, "
+             "3=channel_map, 4=cc_map) plus op-specific fields: "
+             "min_note/max_note/channel_mask (filter), "
+             "transpose_semitones (transpose), velocity_gamma "
+             "(velocity_curve), channel_map (16 ints, -1 drops; "
+             "channel_map), src_cc/dst_cc/out_min/out_max (cc_map). "
+             "Defaults are pass-through identities for fields you omit.")
         .def("set_midi_processor_params",
              &PluginGraph::set_midi_processor_params,
              nb::arg("node_id"), nb::arg("params"),

@@ -56,7 +56,9 @@ Schema notes:
           .mid file; with no sink the node drains and discards.
         - `midi_filter` (`min_note`/`max_note`/`channel_mask`),
           `midi_transpose` (`semitones`), `midi_velocity_curve`
-          (`gamma`): per-event MIDI processors.
+          (`gamma`), `midi_channel_map` (`map`: 16 output channels,
+          -1 drops), `midi_cc_map` (`src_cc`, `dst_cc`, `out_min`,
+          `out_max`): per-event MIDI processors.
         - `midi_merge` (`num_inputs`): fan-in for MIDI streams; wire each
           source to a numbered `dst_port`.
       MIDI edges live in the same `edges` list, tagged `"kind": "midi"`
@@ -65,14 +67,26 @@ Schema notes:
     - Routing nodes: `gain` (`channels`, `gain`), `bus` (`channels`),
       `pick_channel` (`in_channels`, `channel_index`) and `merge_channels`
       (`out_channels`, one mono input per `dst_port`).
+    - `delay` (`channels`, `samples`): the input `samples` samples later.
+      A delay of at least `block_size` samples may close a cycle, so the
+      graph can hold a feedback loop. See docs/dev/new_nodes.md.
+    - `test_signal` (`channels`, `type`): a source with no input file.
+      `type` is `sine` (`freq`), `noise` (`seed`), `sweep` (`f0`, `f1`,
+      `length_seconds`) or `impulse`; all take `level_db` (peak, <= 0)
+      and `repeat_seconds` (0 = once). A project whose only sources are
+      test signals needs `duration_seconds`.
     - `sequencer`: a MIDI source that plays notes in a scale on the step
       grid of the top-level `bpm` (default 120). Fields as written by the
       desktop app (`steps`, `rate`, `root`, `scale`, `octaves`, `density`,
       `gate`, `velocity_min`, `velocity_max`, `mutate`, `seed`, `channel`);
       notes match the desktop's renders sample for sample.
+    - `device_output` takes optional `protect` (default true): in Live, a
+      chunk with a NaN or infinite sample is muted and the device sum is
+      clipped to +-1. It has no effect offline.
     - Live-only nodes load and render as in the desktop's offline render:
-      `device_input` and `metronome` are silent, `device_output` and
-      `meter` are discarded, and `midi_clock` sends nothing. A project
+      `device_input` and `metronome` are silent, `device_output`, `meter`
+      and `scope` (`channels`, `window_ms`) are discarded, `midi_monitor`
+      drops its events, and `midi_clock` sends nothing. A project
       still needs one file `output` to render.
     - `duration_seconds` is optional; when omitted, the render length is
       the maximum length across input source files. If both are missing
@@ -82,7 +96,8 @@ Schema notes:
       `audio_outlet`, `midi_inlet` and `midi_outlet` nodes are its only
       connections. See
       `chain_library` and docs/dev/chains.md.
-    - Optional `layout` object: `{node_id: {"x": float, "y": float}}`.
+    - Optional `layout` object: `{node_id: {"x": float, "y": float}}`,
+      plus `w` and `h` for a visual node the desktop user resized.
       Used by the desktop app's node-graph canvas to remember user-
       edited node positions. Missing entries auto-layout; old project
       files without `layout` continue to parse unchanged.
@@ -215,7 +230,7 @@ class _MidiMergeNode:
 class _LiveOnlyAudioNode:
     """A node with audio only in the desktop's live mode. Offline, an input
     of this kind (`device_input`, `metronome`) is silent and an output
-    (`device_output`, `meter`) is discarded."""
+    (`device_output`, `meter`, `scope`) is discarded."""
 
     id: str
     channels: int
@@ -223,7 +238,7 @@ class _LiveOnlyAudioNode:
 
 @dataclass
 class _RoutingNode:
-    """`gain`, `bus`, `pick_channel` or `merge_channels`."""
+    """`gain`, `bus`, `pick_channel`, `merge_channels` or `delay`."""
 
     id: str
     kind: str
@@ -233,6 +248,15 @@ class _RoutingNode:
     channel_index: int = 0  # pick_channel
     out_channels: int = 2  # merge_channels
     num_inputs: int = 1  # bus: 0 for a chain port with no cable in
+    samples: int = 0  # delay
+
+
+@dataclass
+class _SignalNode:
+    id: str
+    channels: int
+    # Keyword arguments for PluginGraph.add_signal.
+    params: dict
 
 
 @dataclass
@@ -348,6 +372,7 @@ def load_project(project_path: str | Path) -> LoadedProject:
     midi_merges: list[_MidiMergeNode] = []
     routing: list[_RoutingNode] = []
     sequencers: list[_SequencerNode] = []
+    signals: list[_SignalNode] = []
     silent_inputs: list[_LiveOnlyAudioNode] = []
     discarded_outputs: list[_LiveOnlyAudioNode] = []
     node_by_id: dict[str, tuple[str, Any]] = {}  # id -> (kind, dataclass)
@@ -433,6 +458,11 @@ def load_project(project_path: str | Path) -> LoadedProject:
             )
             midi_inputs.append(mi)
             node_by_id[nid] = ("midi_input", mi)
+        elif kind == "midi_monitor":
+            # Live-only event view; offline it drains and discards.
+            mon = _MidiOutputNode(id=nid)
+            midi_outputs.append(mon)
+            node_by_id[nid] = ("midi_monitor", mon)
         elif kind == "midi_output":
             snk = raw.get("sink")
             mo = _MidiOutputNode(
@@ -475,6 +505,35 @@ def load_project(project_path: str | Path) -> LoadedProject:
             )
             midi_procs.append(mp)
             node_by_id[nid] = ("midi_processor", mp)
+        elif kind == "midi_channel_map":
+            cmap = raw.get("map", list(range(16)))
+            if (
+                not isinstance(cmap, list)
+                or len(cmap) != 16
+                or not all(isinstance(v, int) and not isinstance(v, bool) for v in cmap)
+            ):
+                raise ProjectError(
+                    f"midi_channel_map {nid!r}: map must be a list of 16 integers"
+                )
+            mp = _MidiProcessorNode(
+                id=nid,
+                params={"op": 3, "channel_map": cmap},  # MH_MIDI_OP_CHANNEL_MAP
+            )
+            midi_procs.append(mp)
+            node_by_id[nid] = ("midi_processor", mp)
+        elif kind == "midi_cc_map":
+            mp = _MidiProcessorNode(
+                id=nid,
+                params={
+                    "op": 4,  # MH_MIDI_OP_CC_MAP
+                    "src_cc": _optional_field(raw, "src_cc", int, 1),
+                    "dst_cc": _optional_field(raw, "dst_cc", int, 1),
+                    "out_min": _optional_field(raw, "out_min", int, 0),
+                    "out_max": _optional_field(raw, "out_max", int, 127),
+                },
+            )
+            midi_procs.append(mp)
+            node_by_id[nid] = ("midi_processor", mp)
         elif kind in ("midi_merge", "midi_inlet", "midi_outlet"):
             # A chain's MIDI port is a merge of its one cable, or of none.
             num_inputs = (
@@ -485,12 +544,17 @@ def load_project(project_path: str | Path) -> LoadedProject:
             mm = _MidiMergeNode(id=nid, num_inputs=num_inputs)
             midi_merges.append(mm)
             node_by_id[nid] = ("midi_merge", mm)
-        elif kind in ("device_input", "metronome", "device_output", "meter"):
+        elif kind in ("device_input", "metronome", "device_output", "meter", "scope"):
             # Defaults as in the desktop app; a metronome is mono.
             default_ch = 1 if kind == "metronome" else 2
             live = _LiveOnlyAudioNode(
                 id=nid, channels=_optional_int_at_least(raw, "channels", 1, default_ch)
             )
+            if kind == "device_output":
+                # Live-only: mutes non-finite output and clips to +-1.
+                _optional_field(raw, "protect", bool, True)
+            if kind == "scope" and _optional_number(raw, "window_ms", 50.0) <= 0:
+                raise ProjectError(f"scope {nid!r}: window_ms must be > 0")
             if kind in ("device_input", "metronome"):
                 silent_inputs.append(live)
             else:
@@ -503,13 +567,14 @@ def load_project(project_path: str | Path) -> LoadedProject:
             "audio_outlet",
             "pick_channel",
             "merge_channels",
+            "delay",
         ):
             # A chain's audio port is a bus of its one cable, or of none.
             is_port = kind in ("audio_inlet", "audio_outlet")
             rn = _RoutingNode(id=nid, kind="bus" if is_port else kind)
             if is_port:
                 rn.num_inputs = int(nid in fed)
-            if kind in ("gain", "bus") or is_port:
+            if kind in ("gain", "bus", "delay") or is_port:
                 rn.channels = _optional_int_at_least(raw, "channels", 1, 2)
             if kind == "gain":
                 rn.gain = float(_optional_number(raw, "gain", 1.0))
@@ -518,6 +583,8 @@ def load_project(project_path: str | Path) -> LoadedProject:
                 rn.channel_index = _optional_int_at_least(raw, "channel_index", 0, 0)
             if kind == "merge_channels":
                 rn.out_channels = _optional_int_at_least(raw, "out_channels", 1, 2)
+            if kind == "delay":
+                rn.samples = _require_int_at_least(raw, "samples", 0)
             routing.append(rn)
             node_by_id[nid] = (kind, rn)
         elif kind == "midi_clock":
@@ -526,6 +593,28 @@ def load_project(project_path: str | Path) -> LoadedProject:
             mc = _MidiInputNode(id=nid)
             midi_inputs.append(mc)
             node_by_id[nid] = ("midi_clock", mc)
+        elif kind == "test_signal":
+            # Defaults as in the desktop app.
+            sig = _SignalNode(
+                id=nid,
+                channels=_optional_int_at_least(raw, "channels", 1, 2),
+                params={
+                    "type": _optional_field(raw, "type", str, "sine"),
+                    "level_db": float(_optional_number(raw, "level_db", -12.0)),
+                    "freq": float(_optional_number(raw, "freq", 1000.0)),
+                    "f0": float(_optional_number(raw, "f0", 20.0)),
+                    "f1": float(_optional_number(raw, "f1", 20000.0)),
+                    "length_seconds": float(
+                        _optional_number(raw, "length_seconds", 10.0)
+                    ),
+                    "repeat_seconds": float(
+                        _optional_number(raw, "repeat_seconds", 0.0)
+                    ),
+                    "seed": _optional_int_at_least(raw, "seed", 0, 1),
+                },
+            )
+            signals.append(sig)
+            node_by_id[nid] = (kind, sig)
         elif kind == "sequencer":
             seq = _SequencerNode(id=nid, params=_parse_sequencer(nid, raw))
             sequencers.append(seq)
@@ -536,7 +625,7 @@ def load_project(project_path: str | Path) -> LoadedProject:
     if not outputs:
         raise ProjectError(
             "project has no output nodes to render "
-            "(device_output and meter nodes are live-only)"
+            "(device_output, meter and scope nodes are live-only)"
         )
 
     try:
@@ -670,11 +759,18 @@ def load_project(project_path: str | Path) -> LoadedProject:
                     rid = g.add_mix(rn.num_inputs, rn.channels)
                 elif rn.kind == "pick_channel":
                     rid = g.add_pick_channel(rn.in_channels, rn.channel_index)
+                elif rn.kind == "delay":
+                    rid = g.add_delay(rn.channels, rn.samples)
                 else:
                     rid = g.add_merge_channels(rn.out_channels)
             except RuntimeError as exc:
                 raise ProjectError(f"{rn.kind} {rn.id!r}: {exc}") from exc
             id_to_nodeid[rn.id] = rid
+        for sig in signals:
+            try:
+                id_to_nodeid[sig.id] = g.add_signal(sig.channels, **sig.params)
+            except (RuntimeError, ValueError) as exc:
+                raise ProjectError(f"test_signal {sig.id!r}: {exc}") from exc
         for seq in sequencers:
             seq.node_id = g.add_midi_input()
             id_to_nodeid[seq.id] = seq.node_id

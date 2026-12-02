@@ -100,6 +100,13 @@ public:
         return rate_mismatch_.load(std::memory_order_relaxed);
     }
 
+    /** Chunks in which a protected device_output held a NaN or infinity
+        and was muted, since start. */
+    uint32_t protectMuteCount() const noexcept
+    {
+        return protect_mutes_.load(std::memory_order_relaxed);
+    }
+
     /** The device rate that conflicted with the project rate, or 0. */
     double mismatchedDeviceSampleRate() const noexcept
     {
@@ -368,6 +375,9 @@ private:
     std::function<void()>                          on_render_failure_;
     std::atomic<bool>                              rate_mismatch_{ false };
     std::atomic<double>                            mismatched_device_rate_{ 0.0 };
+    std::atomic<uint32_t>                          protect_mutes_{ 0 };
+    // Per device_output, whether this chunk is muted. Sized at start.
+    std::vector<char>                              dev_muted_;
     int                                            cb_block_size_ = 0;
 
     // Transport state. Atomics so the GUI thread can update without

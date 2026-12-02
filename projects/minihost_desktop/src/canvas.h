@@ -281,6 +281,10 @@ public:
     //   {"op":"fit"}       result "zoom"
     //   {"op":"meter","id":id,"peaks":[gain,...],"t":seconds}  feeds a meter
     //   {"op":"meter_state","id":id}  result "level_db", "hold_db", "clip"
+    //   {"op":"view"}  result "zoom", "offset": component = canvas * zoom + offset
+    //   {"op":"drag","from":[x,y],"to":[x,y]}  left-button drag, canvas points
+    //   {"op":"scope","id":id,"bins":[[lo,hi,...],...]}  feeds a scope as Live
+    //     does; each bin holds lo, hi per channel, oldest bin first
     //   {"op":"click","id":id}  a click on the node (clears a clip light);
     //                    "x","y" for a canvas point, "bar": true for the open chain's bar
     //   {"op":"key","key":desc}  a key press (juce::KeyPress description,
@@ -338,6 +342,7 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseMove(const juce::MouseEvent& e) override;
     void mouseUp  (const juce::MouseEvent& e) override;
     void mouseDoubleClick(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent& e,
@@ -370,6 +375,7 @@ private:
         std::vector<int>    missing_inputs;
         juce::StringArray   problems;
         bool                shown = true;   // drawn in the open scope
+        bool                visual = false; // resizable view (NodeKindEntry::visual_size)
         int                 port_dir = 0;   // port nodes: 1 inlet, -1 outlet
         // A port node drawn as a pin of its chain's box: the box's index
         // and the pin's slot on its side.
@@ -396,7 +402,7 @@ private:
     // What did the user grab on mouseDown? Tracks the in-progress
     // gesture so mouseDrag/mouseUp know how to interpret subsequent
     // events.
-    enum class DragKind { None, MovingNodes, ConnectingFromPort, Lasso, Panning };
+    enum class DragKind { None, MovingNodes, ConnectingFromPort, Lasso, Panning, Resizing };
 
     void rebuildLayout();
     void autoPositionNodes();
@@ -587,6 +593,53 @@ private:
     };
     std::map<juce::String, MeterView> meters_;
     void feedMeter(const juce::String& id, int channel, float peak, double now);
+
+    // Scope node: the last kScopeBins min/max bins per channel, drained
+    // from Live's ScopeState by the timer.
+    static constexpr int kScopeBins = 128;
+    struct ScopeView {
+        int                channels = 0;
+        std::vector<float> bins;          // kScopeBins * channels * 2, a ring
+        int                head = 0, count = 0;
+    };
+    std::map<juce::String, ScopeView> scopes_;
+    // Appends one bin (lo, hi per channel) to a scope's ring.
+    void feedScope(const juce::String& id, int channels, const float* bin);
+    void paintScope(juce::Graphics& g, const NodeLayout& n) const;
+    // Draws scope `id`'s ring into `area`; the node body and its window
+    // share it.
+    void drawScopeView(juce::Graphics& g, juce::Rectangle<float> area,
+                       const juce::String& id) const;
+    void openScopeWindow(const juce::String& id);
+
+    // Visual nodes: a resize handle in the bottom-right corner.
+    static constexpr float kResizeHandle   = 12.0f;
+    static constexpr float kVisualMinWidth = 150.0f;
+    static constexpr float kVisualMinHeight = 90.0f;
+    juce::Rectangle<float> resizeHandle(const NodeLayout& n) const
+    { return n.bounds.withTrimmedLeft(n.bounds.getWidth() - kResizeHandle)
+                     .withTrimmedTop(n.bounds.getHeight() - kResizeHandle); }
+    int  hitTestResizeHandle(juce::Point<float> p) const;   // -1 if none
+    float minVisualHeight(const NodeLayout& n) const;
+    void paintResizeHandle(juce::Graphics& g, const NodeLayout& n) const;
+    int                       resize_node_ = -1;
+    juce::Rectangle<float>    resize_start_;
+    // Stores a node's canvas position, keeping any size already saved.
+    void storePosition(const juce::String& id, juce::Point<float> p);
+
+    // MIDI monitor node: the last kMonitorLines events as text, drained
+    // from Live's MonitorState; double-click opens them in a window.
+    static constexpr int kMonitorLines = 256;
+    struct MonitorView {
+        juce::StringArray lines;
+        long long         total = 0;
+    };
+    std::map<juce::String, MonitorView> monitors_;
+    void paintMonitor(juce::Graphics& g, const NodeLayout& n) const;
+    juce::String monitorText(const juce::String& id) const;
+    void openMonitorWindow(const juce::String& id);
+    // Height of a node box before it grows for extra ports.
+    static float minNodeHeight(const juce::String& kind);
     static constexpr float kMeterFloorDb = -60.0f;
     // The strip under a node's subtitle used by meters and sequencers.
     juce::Rectangle<float> nodeStrip(const NodeLayout& n) const
@@ -639,6 +692,10 @@ private:
     static constexpr float    kPortHitRadius = 6.0f;   // half kPortPitch
     static constexpr float    kCanvasPadding = 40.0f;
     static constexpr float    kGrid          = 20.0f;
+
+    // Monitor and scope windows, by node id. Last, so the windows (whose
+    // timers read monitors_ and scopes_) go first.
+    std::map<juce::String, std::unique_ptr<juce::DocumentWindow>> node_windows_;
 };
 
 } // namespace minihost_desktop

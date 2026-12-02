@@ -260,7 +260,7 @@ Supports the context-manager protocol (`with minihost.PluginBus(...) as bus:`).
 
 See [MIDI Routing](midi_routing.md) for the MIDI edge model, the processor and merge nodes, and how a split MIDI path is wired.
 
-General-DAG executor: arbitrary node-to-node audio and MIDI routing (plugin, input, output, mix, channel pick/merge, and MIDI nodes). It backs project files (`load_project` / `render_project`); most users reach it through those rather than wiring nodes by hand. Build the graph (`add_*`, `connect`, `set_mix_gain`), call `compile()`, then `render_block()`.
+General-DAG executor: arbitrary node-to-node audio and MIDI routing (plugin, input, output, mix, channel pick/merge, delay, test signal, and MIDI nodes). It backs project files (`load_project` / `render_project`); most users reach it through those rather than wiring nodes by hand. Build the graph (`add_*`, `connect`, `set_mix_gain`), call `compile()`, then `render_block()`.
 
 ```python
 g = minihost.PluginGraph(max_block_size, sample_rate)
@@ -270,7 +270,7 @@ g.compile()
 g.render_block([in_buf], [out_buf], nframes)
 ```
 
-Key methods: `add_input`, `add_output`, `add_plugin`, `add_mix`, `add_pick_channel`, `add_merge_channels`, `add_midi_input`, `add_midi_output`, `add_midi_processor`, `add_midi_merge`, `connect`, `connect_midi`, `connect_midi_port`, `set_mix_gain`, `set_node_bypass`, `set_node_automation`, `set_midi_input_events`, `set_node_midi`, `get_midi_output_events`, `compile`, `render_block`, `node_time`, `close`. See `_core.pyi` for full signatures.
+Key methods: `add_input`, `add_output`, `add_plugin`, `add_mix`, `add_pick_channel`, `add_merge_channels`, `add_delay`, `add_signal`, `add_midi_input`, `add_midi_output`, `add_midi_processor`, `add_midi_merge`, `connect`, `connect_midi`, `connect_midi_port`, `set_mix_gain`, `set_node_bypass`, `set_node_automation`, `set_midi_input_events`, `set_node_midi`, `get_midi_output_events`, `compile`, `render_block`, `node_time`, `close`. See `_core.pyi` for full signatures.
 
 `set_node_midi(node_id, events)` (added in 0.7.0) stages MIDI straight onto a plugin node, with no `MIDI_INPUT` node and no edge -- for graphs that drive a plugin directly instead of wiring a MIDI topology. If the node has an incoming MIDI edge, the edge wins and the staged events are ignored for that block.
 

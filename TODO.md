@@ -111,6 +111,17 @@
   - Nested chains.
   - Renaming a chain (today: ungroup, then save the nodes as a new chain).
 
+- [ ] **Desktop: spectrum view for `scope`.** Deferred in [docs/dev/new_nodes.md](docs/dev/new_nodes.md#scope). Decide first whether it is worth building: an analyzer plugin in the graph already gives a full-size spectrum in its own editor. A built-in view is worth it only to work with no plugins installed, or to sit on the canvas with the meters. If built:
+  - Link `juce::juce_dsp` to `minihost_desktop` only, for `dsp::FFT` and `dsp::WindowingFunction`. `juce_audio_formats`, its only dependency, already comes in through `juce_audio_utils`. Keep it out of `libminihost`, whose headless build backs the Python wheel.
+  - Queue raw samples per scope (e.g. the last 2048 of channel 0). The min/max bins cannot feed an FFT.
+  - Add `view: "waveform" | "spectrum"` to the desktop and `project.py`.
+  - Draw it in the scope's body and window, which are resizable visual views since 2026-12-02.
+
+- [ ] **Desktop: visual nodes, follow-ups.**
+  - Decide whether `meter`, `sequencer` and `midi_monitor` become visual nodes (set `visual_size` in their registry entry and paint the body at any size).
+  - Save as Chain and chain insert rebuild positions as `{x, y}`, so a resized node inside a chain returns at its default size.
+  - Untested: the resize cursor (`mouseMove`) and the scope window, which need a display.
+
 - [ ] **Desktop: metronome in offline renders.** It is silent offline by design, so live and offline output differ. Decide whether an offline render should include it.
 
 - [ ] **Desktop: untested fixes from 2026-11-04.**

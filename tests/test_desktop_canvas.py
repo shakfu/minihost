@@ -11,6 +11,7 @@ import json
 import struct
 import subprocess
 import wave
+import zlib
 from pathlib import Path
 
 import pytest
@@ -631,6 +632,280 @@ def test_peak_below_full_scale_does_not_clip(tmp_path):
     ops = [_meter([0.999, 0.999], 0.0), {"op": "meter_state", "id": "m"}]
     results, _ = _script(tmp_path, proj, ops)
     assert results[1]["clip"] is False
+
+
+# ----- scope ----- #
+
+
+def _read_png(path):
+    """Decode an 8-bit RGB or RGBA, non-interlaced PNG (what JUCE writes)
+    into rows of (r, g, b) tuples."""
+    data = Path(path).read_bytes()
+    pos, idat, hdr = 8, b"", None
+    while pos < len(data):
+        (n,) = struct.unpack(">I", data[pos : pos + 4])
+        kind, body = data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + n]
+        pos += 12 + n
+        if kind == b"IHDR":
+            hdr = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+    w, h, depth, ctype, _, _, interlace = hdr
+    assert depth == 8 and ctype in (2, 6) and interlace == 0, hdr
+    bpp = 3 if ctype == 2 else 4
+    raw, stride = zlib.decompress(idat), w * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]
+        cur = bytearray(stride)
+        for i in range(stride):
+            a = cur[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if f == 0:
+                pred = 0
+            elif f == 1:
+                pred = a
+            elif f == 2:
+                pred = b
+            elif f == 3:
+                pred = (a + b) // 2
+            else:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            cur[i] = (line[i] + pred) & 0xFF
+        rows.append([tuple(cur[x * bpp : x * bpp + 3]) for x in range(w)])
+        prev = cur
+    return rows
+
+
+def _scope_pixels(tmp_path, bins, channels=2):
+    """Feed `bins` to a scope, snapshot the canvas, and return the set of
+    (x, y) image pixels drawn in the scope's green, plus the node's bounds
+    in image pixels. Bars are about 1.05 px wide and anti-aliased into the
+    dark well, so a pixel counts when green exceeds red and blue by 40."""
+    tmp_path.mkdir(exist_ok=True)
+    proj = _project(tmp_path, [{"id": "sc", "kind": "scope", "channels": channels}])
+    ops = [
+        {"op": "scope", "id": "sc", "bins": bins},
+        {"op": "snapshot", "path": "shot.png", "width": 480, "height": 360},
+        {"op": "bounds"},
+        {"op": "view"},
+    ]
+    results, _ = _script(tmp_path, proj, ops)
+    # The snapshot fits the graph to the image; at this size it only
+    # centres it, so the pixel sizes below hold.
+    assert results[3]["zoom"] == 1.0
+    ox, oy = results[3]["offset"]
+    x, y, w, h = results[2]["bounds"]["sc"]
+    rows = _read_png(tmp_path / "shot.png")
+    green = {
+        (px, py)
+        for py, row in enumerate(rows)
+        for px, (r, g, b) in enumerate(row)
+        if g - max(r, b) > 40
+    }
+    return green, (x + ox, y + oy, w, h)
+
+
+def _band_heights(green):
+    """Rows holding green above and below the widest run of empty rows."""
+    ys = sorted({y for _, y in green})
+    gap = max(range(1, len(ys)), key=lambda i: ys[i] - ys[i - 1])
+    return gap, len(ys) - gap
+
+
+def test_scope_draws_nothing_before_any_bins(tmp_path):
+    green, _ = _scope_pixels(tmp_path, [])
+    assert green == set()
+
+
+def test_scope_draws_each_channel_in_its_own_row(tmp_path):
+    # Channel 0 at full scale, channel 1 silent.
+    green, (x, y, w, h) = _scope_pixels(tmp_path, [[-1.0, 1.0, 0.0, 0.0]] * 128)
+    assert green
+    assert all(x - 1 <= px <= x + w and y - 1 <= py <= y + h for px, py in green)
+    xs = sorted({px for px, _ in green})
+    # 128 bins fill the waveform area: the node less 8 px a side.
+    assert xs[-1] - xs[0] >= w - 2 * 8 - 4
+    full, silent = _band_heights(green)
+    assert full >= 10
+    assert silent <= 2
+
+
+def test_scope_bar_height_follows_the_level(tmp_path):
+    full, _ = _scope_pixels(tmp_path / "a", [[-1.0, 1.0]] * 128, channels=1)
+    half, _ = _scope_pixels(tmp_path / "b", [[-0.5, 0.5]] * 128, channels=1)
+    h_full = len({py for _, py in full})
+    h_half = len({py for _, py in half})
+    assert h_half == pytest.approx(h_full / 2, abs=2)
+
+
+def test_scope_clamps_levels_beyond_full_scale(tmp_path):
+    over, _ = _scope_pixels(tmp_path / "a", [[-3.0, 3.0]] * 128, channels=1)
+    full, _ = _scope_pixels(tmp_path / "b", [[-1.0, 1.0]] * 128, channels=1)
+    assert over == full
+
+
+def test_scope_draws_newest_bins_on_the_right(tmp_path):
+    green, (x, _, w, _) = _scope_pixels(tmp_path, [[-1.0, 1.0]] * 16, channels=1)
+    xs = sorted({px for px, _ in green})
+    right = x + w - 8
+    # 16 of 128 bins: the rightmost eighth of the area.
+    assert right - 4 <= xs[-1] < right
+    assert xs[-1] - xs[0] == pytest.approx(16 * (w - 16) / 128, abs=3)
+
+
+def test_scope_keeps_only_the_last_128_bins(tmp_path):
+    # 100 silent bins, then 128 loud ones: the silent ones scroll out.
+    bins = [[0.0, 0.0]] * 100 + [[-1.0, 1.0]] * 128
+    scrolled, _ = _scope_pixels(tmp_path / "a", bins, channels=1)
+    loud, _ = _scope_pixels(tmp_path / "b", [[-1.0, 1.0]] * 128, channels=1)
+    assert scrolled == loud
+
+
+def test_resized_scope_draws_taller_bars(tmp_path):
+    small, _ = _scope_pixels(tmp_path / "a", [[-1.0, 1.0]] * 128, channels=1)
+    tall_dir = tmp_path / "b"
+    tall_dir.mkdir()
+    proj = _project(tall_dir, [{"id": "sc", "kind": "scope", "channels": 1}])
+    doc = json.loads(proj.read_text())
+    doc["layout"] = {"sc": {"x": 40, "y": 40, "w": 320, "h": 280}}
+    proj.write_text(json.dumps(doc))
+    ops = [
+        {"op": "scope", "id": "sc", "bins": [[-1.0, 1.0]] * 128},
+        {"op": "snapshot", "path": "shot.png", "width": 480, "height": 480},
+        {"op": "view"},
+    ]
+    results, _ = _script(tall_dir, proj, ops)
+    assert results[2]["zoom"] == 1.0
+    rows = _read_png(tall_dir / "shot.png")
+    tall = {y for y, row in enumerate(rows) for r, g, b in row if g - max(r, b) > 40}
+    # 100 px more node height is 100 px more waveform.
+    assert len(tall) - len({y for _, y in small}) == pytest.approx(100, abs=2)
+
+
+def test_scope_op_rejects_a_bin_of_the_wrong_size(tmp_path):
+    proj = _project(tmp_path, [{"id": "sc", "kind": "scope", "channels": 2}])
+    results, _ = _script(
+        tmp_path, proj, [{"op": "scope", "id": "sc", "bins": [[0.0, 1.0]]}], ok=False
+    )
+    assert not results[0]["ok"]
+    assert "4 values" in results[0]["error"]
+
+
+# ----- visual nodes: size and resizing ----- #
+
+
+def _visual_project(tmp_path, layout=None):
+    proj = _project(
+        tmp_path,
+        [
+            {"id": "sc", "kind": "scope", "channels": 2},
+            {"id": "g", "kind": "gain", "channels": 2, "gain": 1.0},
+        ],
+    )
+    doc = json.loads(proj.read_text())
+    doc["layout"] = layout or {
+        "sc": {"x": 40, "y": 40},
+        "g": {"x": 400, "y": 40},
+        "spk": {"x": 400, "y": 140},
+    }
+    proj.write_text(json.dumps(doc))
+    return proj
+
+
+def _corner(bounds, inset=4):
+    """A point inside a node's resize handle, in canvas coordinates."""
+    x, y, w, h = bounds
+    return [x + w - inset, y + h - inset]
+
+
+def test_scope_is_drawn_at_its_default_visual_size(tmp_path):
+    results, _ = _script(tmp_path, _visual_project(tmp_path), [{"op": "bounds"}])
+    bounds = results[0]["bounds"]
+    assert bounds["sc"][2:] == [320, 180]
+    assert bounds["g"][2:] == [150, 48]
+
+
+def test_dragging_the_corner_resizes_and_saves_the_size(tmp_path):
+    proj = _visual_project(tmp_path)
+    results, _ = _script(tmp_path, proj, [{"op": "bounds"}])
+    sc = results[0]["bounds"]["sc"]
+    start = _corner(sc)
+    ops = [
+        {"op": "drag", "from": start, "to": [start[0] + 100, start[1] + 60]},
+        {"op": "bounds"},
+    ]
+    results, saved = _script(tmp_path, proj, ops)
+    assert results[1]["bounds"]["sc"] == [40, 40, 420, 240]
+    assert saved["layout"]["sc"] == {"x": 40, "y": 40, "w": 420, "h": 240}
+
+
+def test_resize_is_one_undo_step(tmp_path):
+    proj = _visual_project(tmp_path)
+    start = _corner([40, 40, 320, 180])
+    ops = [
+        {"op": "drag", "from": start, "to": [start[0] + 100, start[1] + 60]},
+        {"op": "bounds"},
+        {"op": "undo"},
+        {"op": "bounds"},
+    ]
+    results, saved = _script(tmp_path, proj, ops)
+    assert results[1]["bounds"]["sc"] == [40, 40, 420, 240]
+    assert results[3]["bounds"]["sc"] == [40, 40, 320, 180]
+    assert "w" not in saved["layout"]["sc"]
+
+
+def test_resize_stops_at_the_minimum_size(tmp_path):
+    proj = _visual_project(tmp_path)
+    start = _corner([40, 40, 320, 180])
+    ops = [{"op": "drag", "from": start, "to": [0, 0]}, {"op": "bounds"}]
+    results, _ = _script(tmp_path, proj, ops)
+    assert results[1]["bounds"]["sc"] == [40, 40, 150, 90]
+
+
+def test_moving_a_resized_node_keeps_its_size(tmp_path):
+    layout = {"sc": {"x": 40, "y": 40, "w": 400, "h": 220}, "g": {"x": 500, "y": 40}}
+    proj = _visual_project(tmp_path, layout)
+    ops = [{"op": "move", "id": "sc", "x": 60, "y": 300}, {"op": "bounds"}]
+    results, saved = _script(tmp_path, proj, ops)
+    assert results[1]["bounds"]["sc"] == [60, 300, 400, 220]
+    assert saved["layout"]["sc"] == {"x": 60, "y": 300, "w": 400, "h": 220}
+
+
+def test_ordinary_node_corner_drag_moves_it(tmp_path):
+    proj = _visual_project(tmp_path)
+    start = _corner([400, 40, 150, 48])
+    ops = [
+        {"op": "drag", "from": start, "to": [start[0] + 30, start[1] + 30]},
+        {"op": "bounds"},
+    ]
+    results, _ = _script(tmp_path, proj, ops)
+    assert results[1]["bounds"]["g"] == [430, 70, 150, 48]
+
+
+@pytest.mark.parametrize("size", [{"w": -5, "h": 100}, {"w": "big", "h": 100}])
+def test_a_bad_saved_size_falls_back_to_the_default(tmp_path, size):
+    layout = {"sc": {"x": 40, "y": 40, **size}, "g": {"x": 400, "y": 40}}
+    proj = _visual_project(tmp_path, layout)
+    results, _ = _script(tmp_path, proj, [{"op": "bounds"}])
+    assert results[0]["bounds"]["sc"][2:] == [320, 180]
+
+
+def test_paste_keeps_a_resized_nodes_size(tmp_path):
+    layout = {"sc": {"x": 40, "y": 40, "w": 400, "h": 220}, "g": {"x": 500, "y": 40}}
+    proj = _visual_project(tmp_path, layout)
+    ops = [
+        {"op": "select", "ids": ["sc"]},
+        {"op": "copy"},
+        {"op": "paste", "x": 40, "y": 400},
+        {"op": "bounds"},
+    ]
+    results, _ = _script(tmp_path, proj, ops)
+    (new_id,) = set(results[3]["bounds"]) - {"sc", "g", "spk"}
+    assert results[3]["bounds"][new_id] == [40, 400, 400, 220]
 
 
 # ----- plugin probe ----- #

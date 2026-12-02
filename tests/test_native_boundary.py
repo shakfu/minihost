@@ -262,7 +262,7 @@ def test_midi_out_capacity_is_bounded(fx, cap):
         (dict(op=1, transpose_semitones=2**40), "transpose_semitones"),
         (dict(op=2, velocity_gamma=NAN), "velocity_gamma"),
         (dict(op=2, velocity_gamma=0.0), "velocity_gamma"),
-        (dict(op=3), "MH_MidiOp"),
+        (dict(op=5), "MH_MidiOp"),  # past MH_MIDI_OP_CC_MAP
     ],
 )
 def test_midi_processor_params_are_range_checked(params, match):

@@ -24,7 +24,8 @@
 //   - Latency compensation at fan-in: inputs that arrive earlier are
 //     delayed to match. Follows each plugin's reported latency block by
 //     block, up to 32768 samples. MIDI is not compensated.
-//   - No feedback loops.
+//   - Feedback loops only through a delay node of at least
+//     max_block_size samples (mh_graph_add_delay).
 //
 // Threading:
 //   - mh_graph_render_block: audio-thread-only, no internal lock.
@@ -56,12 +57,54 @@ typedef enum MH_NodeKind {
     MH_NODE_MERGE_CHANNELS  = 7,
     MH_NODE_MIDI_PROCESSOR  = 8,
     MH_NODE_MIDI_MERGE      = 9,
+    MH_NODE_DELAY           = 10,
+    MH_NODE_SIGNAL          = 11,
 } MH_NodeKind;
+
+typedef enum MH_SignalType {
+    MH_SIGNAL_SINE    = 0,
+    MH_SIGNAL_NOISE   = 1,
+    MH_SIGNAL_SWEEP   = 2,
+    MH_SIGNAL_IMPULSE = 3,
+} MH_SignalType;
+
+// Configuration for an MH_NODE_SIGNAL. `type` selects which fields
+// below apply; the rest are ignored. Every channel carries the same
+// signal. Time starts at frame 0 at compile.
+//
+// SINE: sine at `freq` Hz, 0 < freq <= sample_rate / 2.
+// NOISE: white noise, uniform in [-level, level], from xorshift32
+//   seeded with `seed` (0 is treated as 1).
+// SWEEP: exponential sine sweep from `f0` to `f1` Hz (each in
+//   (0, sample_rate / 2], f0 != f1) over `length_seconds` (> 0), then
+//   silence.
+// IMPULSE: one sample at full level, then silence.
+//
+// All: `level_db` is the peak level in dBFS (finite, <= 0).
+// `repeat_seconds` > 0 restarts the signal every that many seconds,
+// rounded to whole samples; 0 plays it once.
+typedef struct MH_SignalParams {
+    MH_SignalType type;
+    double        level_db;
+    double        freq;
+    double        f0;
+    double        f1;
+    double        length_seconds;
+    double        repeat_seconds;
+    unsigned int  seed;
+} MH_SignalParams;
+
+// Longest delay mh_graph_add_delay accepts, in samples. 21.8 s at 48 kHz.
+#define MH_GRAPH_MAX_DELAY_SAMPLES (1 << 20)
 
 typedef enum MH_MidiOp {
     MH_MIDI_OP_FILTER          = 0,
     MH_MIDI_OP_TRANSPOSE       = 1,
     MH_MIDI_OP_VELOCITY_CURVE  = 2,
+    // The ops below need mh_graph_add_midi_processor_ex /
+    // mh_graph_set_midi_processor_params_ex (MH_MidiProcessorParamsEx).
+    MH_MIDI_OP_CHANNEL_MAP     = 3,
+    MH_MIDI_OP_CC_MAP          = 4,
 } MH_MidiOp;
 
 // Configuration for an MH_NODE_MIDI_PROCESSOR. The `op` field selects
@@ -90,6 +133,28 @@ typedef struct MH_MidiProcessorParams {
     // VELOCITY_CURVE:
     float velocity_gamma;       // 1.0 = identity, <1 = compress, >1 = expand
 } MH_MidiProcessorParams;
+
+// Parameters for every MH_MidiOp, for the _ex functions. `base` holds the
+// op and the fields of the first three ops.
+//
+// CHANNEL_MAP: channel_map[i] is the output channel (0..15) of events on
+//   input channel i, or -1 to drop them. Applies to channel-voice
+//   messages; system messages pass through unchanged.
+// CC_MAP: a Control Change number `src_cc` becomes `dst_cc`, its value
+//   scaled linearly from 0..127 to out_min..out_max, rounded to nearest
+//   (out_min > out_max inverts). All four in 0..127. Other events pass
+//   through unchanged.
+//
+// MH_MidiProcessorParams is passed by value, so appending these fields
+// to it would change how existing binaries pass it; hence a new struct.
+typedef struct MH_MidiProcessorParamsEx {
+    MH_MidiProcessorParams base;
+    int channel_map[16];
+    int src_cc;
+    int dst_cc;
+    int out_min;
+    int out_max;
+} MH_MidiProcessorParamsEx;
 
 // Opaque node handle. Returned by add_* in topological-add order.
 typedef int MH_NodeId;
@@ -177,6 +242,14 @@ MH_NodeId mh_graph_add_midi_processor(MH_PluginGraph* g,
 int mh_graph_set_midi_processor_params(MH_PluginGraph* g, MH_NodeId node,
                                           MH_MidiProcessorParams params);
 
+// As mh_graph_add_midi_processor and mh_graph_set_midi_processor_params,
+// for every op. The plain functions reject CHANNEL_MAP and CC_MAP.
+MH_NodeId mh_graph_add_midi_processor_ex(MH_PluginGraph* g,
+                                         const MH_MidiProcessorParamsEx* params,
+                                         char* err_buf, size_t err_buf_size);
+int mh_graph_set_midi_processor_params_ex(MH_PluginGraph* g, MH_NodeId node,
+                                          const MH_MidiProcessorParamsEx* params);
+
 // Add a MIDI merge node: concatenates events from `num_inputs`
 // separate MIDI input ports (0..num_inputs-1) into one output
 // stream, sorted by sample_offset (stable across ports). The
@@ -185,6 +258,28 @@ int mh_graph_set_midi_processor_params(MH_PluginGraph* g, MH_NodeId node,
 // emits no events.
 MH_NodeId mh_graph_add_midi_merge(MH_PluginGraph* g, int num_inputs,
                                      char* err_buf, size_t err_buf_size);
+
+// Add a delay node: one input port and one output, both `channels`
+// channels; the output is the input `samples` samples earlier
+// (0 <= samples <= MH_GRAPH_MAX_DELAY_SAMPLES).
+//
+// A delay of at least the graph's max_block_size samples does not order
+// the schedule: its output for a block was written in earlier blocks,
+// so it may close a cycle (a feedback loop). A shorter delay is an
+// ordinary node, and a cycle through it fails compile.
+//
+// Non-finite input samples, and samples smaller in magnitude than 1e-30,
+// are stored as 0, so a NaN cannot circulate in a loop and a decaying
+// loop does not reach denormals. The delay is intentional, so latency
+// compensation does not count it.
+MH_NodeId mh_graph_add_delay(MH_PluginGraph* g, int channels, int samples,
+                             char* err_buf, size_t err_buf_size);
+
+// Add a signal node: a `channels`-channel test signal source with no
+// inputs. See MH_SignalParams. The graph copies *params.
+MH_NodeId mh_graph_add_signal(MH_PluginGraph* g, int channels,
+                              const MH_SignalParams* params,
+                              char* err_buf, size_t err_buf_size);
 
 // Add a MIDI input node: produces a per-block MIDI event stream
 // supplied by the caller via mh_graph_set_midi_input_events.
@@ -257,7 +352,8 @@ int mh_graph_connect_midi_port(MH_PluginGraph* g,
                                   int dst_port,
                                   char* err_buf, size_t err_buf_size);
 
-// Compile: validate topology (acyclic, all required inputs connected,
+// Compile: validate topology (acyclic apart from edges into delay nodes
+// of at least max_block_size samples, all required inputs connected,
 // channel counts match across edges), produce a topological schedule,
 // and allocate the per-node output buffer pool.
 //

@@ -47,6 +47,9 @@ struct CanvasNodeInfo {
 struct NodeKindEntry {
     juce::String kind_string;       // JSON "kind" field
     juce::Colour colour;            // canvas node accent (by category)
+    // Non-zero for a visual node: the canvas draws it this size by
+    // default, lets the user resize it, and paints its view in the body.
+    juce::Point<float> visual_size;
 
     // -- iteration --
     // doc.<this kind>.size().

@@ -410,6 +410,19 @@ class PluginGraph:
     def add_mix(self, num_inputs: int, channels: int) -> int: ...
     def add_pick_channel(self, in_channels: int, channel_index: int) -> int: ...
     def add_merge_channels(self, out_channels: int) -> int: ...
+    def add_delay(self, channels: int, samples: int) -> int: ...
+    def add_signal(
+        self,
+        channels: int,
+        type: str = "sine",
+        level_db: float = -12.0,
+        freq: float = 1000.0,
+        f0: float = 20.0,
+        f1: float = 20000.0,
+        length_seconds: float = 10.0,
+        repeat_seconds: float = 0.0,
+        seed: int = 1,
+    ) -> int: ...
     def add_midi_processor(self, params: dict[str, Any]) -> int: ...
     def set_midi_processor_params(
         self, node_id: int, params: dict[str, Any]

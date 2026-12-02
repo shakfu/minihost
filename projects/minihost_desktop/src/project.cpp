@@ -155,6 +155,71 @@ int resampleQualityFromName(const juce::String& name)
     return -1;
 }
 
+LoadedProject::ScopeState::ScopeState(int ch, int frames)
+    : channels(ch), bin_frames(std::max(1, frames)),
+      lo((size_t) ch, 0.0f), hi((size_t) ch, 0.0f),
+      bins((size_t) kCapacity * (size_t) ch * 2, 0.0f)
+{
+}
+
+void LoadedProject::updateScopes(float* const* const* out_buffers, int nframes)
+{
+    for (size_t k = 0; k < scope_states.size(); ++k)
+    {
+        auto& st = *scope_states[k];
+        float* const* chans = out_buffers[(size_t) scope_buffer_indices[k]];
+        for (int i = 0; i < nframes; ++i)
+        {
+            for (int c = 0; c < st.channels; ++c)
+            {
+                const float x = chans[c][i];
+                if (st.filled == 0) { st.lo[(size_t) c] = x; st.hi[(size_t) c] = x; }
+                else
+                {
+                    st.lo[(size_t) c] = std::min(st.lo[(size_t) c], x);
+                    st.hi[(size_t) c] = std::max(st.hi[(size_t) c], x);
+                }
+            }
+            if (++st.filled < st.bin_frames) continue;
+            st.filled = 0;
+            const auto w = st.fifo.write(1);
+            if (w.blockSize1 == 0) continue;   // GUI behind: drop the bin
+            float* dst = st.bins.data() + (size_t) w.startIndex1 * (size_t) st.channels * 2;
+            for (int c = 0; c < st.channels; ++c)
+            {
+                dst[2 * c]     = st.lo[(size_t) c];
+                dst[2 * c + 1] = st.hi[(size_t) c];
+            }
+        }
+    }
+}
+
+void LoadedProject::updateMonitors(long long pos)
+{
+    for (size_t k = 0; k < monitor_states.size(); ++k)
+    {
+        auto& st = *monitor_states[k];
+        int count = 0;
+        mh_graph_get_midi_output_events(graph->handle(), monitor_node_ids[k],
+                                        monitor_scratch.data(),
+                                        (int) monitor_scratch.size(), &count);
+        const int n = std::min(count, (int) monitor_scratch.size());
+        st.total.fetch_add(count, std::memory_order_relaxed);
+        const auto w = st.fifo.write(n);
+        int src = 0;
+        auto put = [&](int start, int size) {
+            for (int j = 0; j < size; ++j, ++src)
+            {
+                const auto& e = monitor_scratch[(size_t) src];
+                st.events[(size_t) (start + j)] = { pos + e.sample_offset,
+                    e.status, e.data1, e.data2 };
+            }
+        };
+        put(w.startIndex1, w.blockSize1);
+        put(w.startIndex2, w.blockSize2);
+    }
+}
+
 void LoadedProject::updateMeters(float* const* const* out_buffers, int nframes)
 {
     for (size_t m = 0; m < meter_states.size(); ++m)
@@ -544,11 +609,14 @@ ProjectDocument parseProject(const juce::var& doc, const juce::File& project_dir
     for (const auto& n : out.device_inputs)  atLeast("device_input", n.id, "channels", n.channels, 1);
     for (const auto& n : out.device_outputs) atLeast("device_output", n.id, "channels", n.channels, 1);
     for (const auto& n : out.meters)         atLeast("meter", n.id, "channels", n.channels, 1);
+    for (const auto& n : out.scopes)         atLeast("scope", n.id, "channels", n.channels, 1);
     for (const auto& n : out.gains)          atLeast("gain", n.id, "channels", n.channels, 1);
     for (const auto& n : out.buses)          atLeast("bus", n.id, "channels", n.channels, 1);
     for (const auto& n : out.audio_inlets)   atLeast("audio_inlet", n.id, "channels", n.channels, 1);
     for (const auto& n : out.audio_outlets)  atLeast("audio_outlet", n.id, "channels", n.channels, 1);
     for (const auto& n : out.metronomes)     atLeast("metronome", n.id, "channels", n.channels, 1);
+    for (const auto& n : out.delays)         atLeast("delay", n.id, "channels", n.channels, 1);
+    for (const auto& n : out.test_signals)   atLeast("test_signal", n.id, "channels", n.channels, 1);
     for (const auto& n : out.mixes)
     {
         atLeast("mix", n.id, "channels", n.channels, 1);
@@ -672,6 +740,13 @@ ProjectDocument parseProject(const juce::var& doc, const juce::File& project_dir
                 NodePosition p;
                 p.x = (float) (double) pos["x"];
                 p.y = (float) (double) pos["y"];
+                // Optional size; a bad one falls back to the default.
+                const double w = pos.getProperty("w", 0.0), h = pos.getProperty("h", 0.0);
+                if (std::isfinite(w) && std::isfinite(h) && w > 0.0 && h > 0.0)
+                {
+                    p.w = (float) w;
+                    p.h = (float) h;
+                }
                 out.layout[nid] = p;
             }
         }
@@ -766,6 +841,11 @@ juce::String serializeProject(const ProjectDocument& doc, const juce::File& base
             auto* pos = new juce::DynamicObject();
             pos->setProperty("x", (double) kv.second.x);
             pos->setProperty("y", (double) kv.second.y);
+            if (kv.second.w > 0.0f && kv.second.h > 0.0f)
+            {
+                pos->setProperty("w", (double) kv.second.w);
+                pos->setProperty("h", (double) kv.second.h);
+            }
             layout->setProperty(juce::String(kv.first), juce::var(pos));
         }
         root->setProperty("layout", juce::var(layout));
@@ -1239,7 +1319,8 @@ bool renderProject(LoadedProject& proj,
     const size_t n_file_out   = proj.doc.outputs.size();
     const size_t n_dev_out    = proj.doc.device_outputs.size();
     const size_t n_meters_out = proj.doc.meters.size();
-    const size_t n_audio_out  = n_file_out + n_dev_out + n_meters_out;
+    const size_t n_audio_out  = n_file_out + n_dev_out + n_meters_out
+                              + proj.doc.scopes.size();
     std::vector<std::vector<float>>  out_planar(n_audio_out);
     std::vector<std::vector<float*>> out_ch_ptrs(n_audio_out);
     std::vector<float* const*>       out_top_ptrs(n_audio_out);
@@ -1247,7 +1328,9 @@ bool renderProject(LoadedProject& proj,
         if (i < n_file_out) return proj.doc.outputs[i].channels;
         if (i < n_file_out + n_dev_out)
             return proj.doc.device_outputs[i - n_file_out].channels;
-        return proj.doc.meters[i - n_file_out - n_dev_out].channels;
+        if (i < n_file_out + n_dev_out + n_meters_out)
+            return proj.doc.meters[i - n_file_out - n_dev_out].channels;
+        return proj.doc.scopes[i - n_file_out - n_dev_out - n_meters_out].channels;
     };
     for (size_t i = 0; i < n_audio_out; ++i)
     {

@@ -8,6 +8,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace minihost_desktop {
@@ -811,6 +812,12 @@ NodeKindEntry makeDeviceOutput()
         s.id          = id;
         s.channels    = prop_int(n, "channels", 2);
         s.device_name = prop_string(n, "device_name", {});
+        if (n.getDynamicObject()->hasProperty("protect"))
+        {
+            if (!n["protect"].isBool())
+                throw project::ProjectError("protect must be true or false");
+            s.protect = (bool) n["protect"];
+        }
         d.device_outputs.push_back(std::move(s));
     };
     e.serialize_all = [](const ProjectDocument& d,
@@ -821,6 +828,10 @@ NodeKindEntry makeDeviceOutput()
             o->setProperty("channels", n.channels);
             if (n.device_name.isNotEmpty())
                 o->setProperty("device_name", n.device_name);
+            // Written only when off, so files saved before it existed
+            // round-trip unchanged.
+            if (!n.protect)
+                o->setProperty("protect", false);
             push(o, "device_output", n.id);
         }
     };
@@ -831,6 +842,7 @@ NodeKindEntry makeDeviceOutput()
             s.id + "\n(speakers, " + juce::String(s.channels) + "ch"
               + (s.device_name.isNotEmpty()
                   ? juce::String(", ") + s.device_name : juce::String())
+              + (s.protect ? juce::String() : juce::String(", unprotected"))
               + ")",
             1, 0
         };
@@ -854,6 +866,9 @@ NodeKindEntry makeDeviceOutput()
         aw.addTextEditor("channels",    juce::String(s.channels), "channels");
         aw.addTextEditor("device_name", s.device_name,
                          "device name (empty = engine default)");
+        aw.addComboBox("protect", { "off", "on" },
+                       "protect (mute NaN/inf, clip to +-1)");
+        aw.getComboBoxComponent("protect")->setSelectedItemIndex(s.protect ? 1 : 0);
     };
     e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
                         const juce::String& new_id,
@@ -862,6 +877,7 @@ NodeKindEntry makeDeviceOutput()
         if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
         s.channels    = std::max(1, read_int(aw, "channels", s.channels));
         s.device_name = aw.getTextEditorContents("device_name").trim();
+        s.protect     = aw.getComboBoxComponent("protect")->getSelectedItemIndex() == 1;
     };
 
     e.load_one = [](const ProjectDocument& d, int i,
@@ -1027,6 +1043,145 @@ NodeKindEntry makeMeter()
             (int) (d.outputs.size() + d.device_outputs.size() + (size_t) i));
         lp.meter_states.push_back(
             std::make_unique<LoadedProject::MeterState>(s.channels));
+    };
+    return e;
+}
+
+NodeKindEntry makeScope()
+{
+    NodeKindEntry e;
+    e.kind_string = "scope";
+    e.colour      = palette::kMonitor;
+    e.visual_size = { 320.0f, 180.0f };
+    e.count       = count_of  <&ProjectDocument::scopes>;
+    e.id_at       = id_of     <&ProjectDocument::scopes>;
+    e.erase_by_id = erase_of  <&ProjectDocument::scopes>;
+    e.menu_label  = "Add Scope";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::ScopeNodeSpec s;
+        s.id        = id;
+        s.channels  = prop_int   (n, "channels",  s.channels);
+        s.window_ms = prop_double(n, "window_ms", s.window_ms);
+        if (!(std::isfinite(s.window_ms) && s.window_ms > 0.0))
+            throw project::ProjectError("window_ms must be a number > 0");
+        d.scopes.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.scopes) {
+            auto* o = new juce::DynamicObject();
+            o->setProperty("channels",  n.channels);
+            o->setProperty("window_ms", n.window_ms);
+            push(o, "scope", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.scopes[(size_t) i];
+        return CanvasNodeInfo{
+            s.id + "\n(scope " + juce::String(s.window_ms, 0) + " ms, "
+              + juce::String(s.channels) + "ch)",
+            1, 0
+        };
+    };
+    e.channels_for = [](const ProjectDocument& d, int i, bool) {
+        return d.scopes[(size_t) i].channels;
+    };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::ScopeNodeSpec s;
+        s.id = uniqueId(d, "scope");
+        d.scopes.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("Scope (live waveform)");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i,
+                       juce::AlertWindow& aw) {
+        const auto& s = d.scopes[(size_t) i];
+        aw.addTextEditor("channels",  juce::String(s.channels),  "channels");
+        aw.addTextEditor("window_ms", juce::String(s.window_ms), "time shown (ms)");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.scopes[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        s.channels = std::max(1, read_int(aw, "channels", s.channels));
+        const double w = aw.getTextEditorContents("window_ms").getDoubleValue();
+        if (std::isfinite(w) && w > 0.0) s.window_ms = w;
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject& lp) {
+        const auto& s = d.scopes[(size_t) i];
+        id_to_node[s.id.toStdString()] = g.addOutput(s.channels);
+        lp.scope_buffer_indices.push_back((int) (d.outputs.size()
+            + d.device_outputs.size() + d.meters.size() + (size_t) i));
+        const int bin = (int) std::lround(s.window_ms * 0.001 * d.sample_rate / 128.0);
+        lp.scope_states.push_back(
+            std::make_unique<LoadedProject::ScopeState>(s.channels, bin));
+    };
+    return e;
+}
+
+NodeKindEntry makeMidiMonitor()
+{
+    NodeKindEntry e;
+    e.kind_string = "midi_monitor";
+    e.colour      = palette::kMonitor;
+    e.count       = count_of  <&ProjectDocument::midi_monitors>;
+    e.id_at       = id_of     <&ProjectDocument::midi_monitors>;
+    e.erase_by_id = erase_of  <&ProjectDocument::midi_monitors>;
+    e.is_midi_sink = true;
+    e.menu_label  = "Add MIDI Monitor";
+
+    e.parse = [](const juce::var&, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::MidiMonitorNodeSpec s;
+        s.id = id;
+        d.midi_monitors.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.midi_monitors)
+            push(new juce::DynamicObject(), "midi_monitor", n.id);
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        return CanvasNodeInfo{ d.midi_monitors[(size_t) i].id + "\n(midi monitor)", 1, 0 };
+    };
+    e.channels_for = [](const ProjectDocument&, int, bool){ return -1; };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::MidiMonitorNodeSpec s;
+        s.id = uniqueId(d, "monitor");
+        d.midi_monitors.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("MIDI monitor (live event list)");
+    };
+    e.dialog_emit = [](const ProjectDocument&, int, juce::AlertWindow&) {};
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow&,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.midi_monitors[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject& lp) {
+        const auto& s = d.midi_monitors[(size_t) i];
+        const auto nid = g.addMidiOutput();
+        id_to_node[s.id.toStdString()] = nid;
+        lp.monitor_node_ids.push_back(nid);
+        lp.monitor_states.push_back(std::make_unique<LoadedProject::MonitorState>());
     };
     return e;
 }
@@ -1438,6 +1593,243 @@ NodeKindEntry makeMergeChannels()
 }
 
 //============================================================
+// delay, test_signal (docs/dev/new_nodes.md)
+//============================================================
+
+static double read_double(juce::AlertWindow& aw, const juce::String& field,
+                          double dflt)
+{
+    auto t = aw.getTextEditorContents(field);
+    if (t.isEmpty()) return dflt;
+    return t.getDoubleValue();
+}
+
+NodeKindEntry makeDelay()
+{
+    NodeKindEntry e;
+    e.kind_string = "delay";
+    e.colour      = palette::kRouting;
+    e.count       = count_of  <&ProjectDocument::delays>;
+    e.id_at       = id_of     <&ProjectDocument::delays>;
+    e.erase_by_id = erase_of  <&ProjectDocument::delays>;
+    e.menu_label  = "Add Delay";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::DelayNodeSpec s;
+        s.id       = id;
+        s.channels = prop_int(n, "channels", 2);
+        s.samples  = require_int(n, "samples");
+        d.delays.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.delays) {
+            auto* o = new juce::DynamicObject();
+            o->setProperty("channels", n.channels);
+            o->setProperty("samples",  n.samples);
+            push(o, "delay", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.delays[(size_t) i];
+        const juce::String len = d.sample_rate > 0
+            ? juce::String(1000.0 * s.samples / d.sample_rate, 1) + " ms"
+            : juce::String(s.samples) + " smp";
+        return CanvasNodeInfo{
+            s.id + "\n(delay " + len + ", " + juce::String(s.channels) + "ch)",
+            1, 1
+        };
+    };
+    e.channels_for = [](const ProjectDocument& d, int i, bool) {
+        return d.delays[(size_t) i].channels;
+    };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::DelayNodeSpec s;
+        s.id = uniqueId(d, "delay");
+        // A quarter second, and never shorter than a block, so it can
+        // close a feedback loop.
+        s.samples = std::max(d.block_size, d.sample_rate / 4);
+        d.delays.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("Delay node");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i,
+                       juce::AlertWindow& aw) {
+        const auto& s = d.delays[(size_t) i];
+        aw.addTextEditor("channels", juce::String(s.channels), "channels");
+        aw.addTextEditor("samples",  juce::String(s.samples),
+                         "delay in samples (a feedback loop needs >= "
+                         + juce::String(d.block_size) + ")");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.delays[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        s.channels = std::max(1, read_int(aw, "channels", s.channels));
+        s.samples  = std::max(0, std::min(MH_GRAPH_MAX_DELAY_SAMPLES,
+                                          read_int(aw, "samples", s.samples)));
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject&) {
+        const auto& s = d.delays[(size_t) i];
+        char err[256] = {0};
+        auto nid = mh_graph_add_delay(g.handle(), s.channels, s.samples,
+                                      err, sizeof(err));
+        if (nid < 0)
+            throw project::ProjectError(("delay " + s.id + ": "
+                + juce::String(static_cast<const char*>(err))).toStdString());
+        id_to_node[s.id.toStdString()] = nid;
+    };
+    return e;
+}
+
+const juce::StringArray kSignalTypes { "sine", "noise", "sweep", "impulse" };
+
+NodeKindEntry makeTestSignal()
+{
+    NodeKindEntry e;
+    e.kind_string = "test_signal";
+    e.colour      = palette::kSource;
+    e.count       = count_of  <&ProjectDocument::test_signals>;
+    e.id_at       = id_of     <&ProjectDocument::test_signals>;
+    e.erase_by_id = erase_of  <&ProjectDocument::test_signals>;
+    e.menu_label  = "Add Test Signal";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::TestSignalNodeSpec s;
+        s.id             = id;
+        s.channels       = prop_int   (n, "channels",       s.channels);
+        s.type           = prop_string(n, "type",           s.type);
+        s.level_db       = prop_double(n, "level_db",       s.level_db);
+        s.freq           = prop_double(n, "freq",           s.freq);
+        s.f0             = prop_double(n, "f0",             s.f0);
+        s.f1             = prop_double(n, "f1",             s.f1);
+        s.length_seconds = prop_double(n, "length_seconds", s.length_seconds);
+        s.repeat_seconds = prop_double(n, "repeat_seconds", s.repeat_seconds);
+        if (n.getDynamicObject()->hasProperty("seed"))
+        {
+            const auto v = n["seed"];
+            if (!(v.isInt() || v.isInt64()))
+                throw project::ProjectError("seed must be an integer");
+            s.seed = (juce::int64) v;
+        }
+        if (!kSignalTypes.contains(s.type))
+            throw project::ProjectError(("type must be sine, noise, sweep or "
+                "impulse, got '" + s.type + "'").toStdString());
+        if (s.seed < 0 || s.seed > 0xFFFFFFFFLL)
+            throw project::ProjectError(("seed must be in [0, 4294967295], got "
+                + juce::String(s.seed)).toStdString());
+        d.test_signals.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.test_signals) {
+            auto* o = new juce::DynamicObject();
+            o->setProperty("channels",       n.channels);
+            o->setProperty("type",           n.type);
+            o->setProperty("level_db",       n.level_db);
+            o->setProperty("freq",           n.freq);
+            o->setProperty("f0",             n.f0);
+            o->setProperty("f1",             n.f1);
+            o->setProperty("length_seconds", n.length_seconds);
+            o->setProperty("repeat_seconds", n.repeat_seconds);
+            o->setProperty("seed",           n.seed);
+            push(o, "test_signal", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.test_signals[(size_t) i];
+        juce::String what = s.type;
+        if (s.type == "sine")  what << " " << juce::String(s.freq, 0) << " Hz";
+        if (s.type == "sweep") what << " " << juce::String(s.f0, 0) << "-"
+                                    << juce::String(s.f1, 0) << " Hz";
+        return CanvasNodeInfo{
+            s.id + "\n(" + what + ", " + juce::String(s.level_db, 1) + " dB)",
+            0, 1
+        };
+    };
+    e.channels_for = [](const ProjectDocument& d, int i, bool) {
+        return d.test_signals[(size_t) i].channels;
+    };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::TestSignalNodeSpec s;
+        s.id = uniqueId(d, "signal");
+        d.test_signals.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("Test signal");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i,
+                       juce::AlertWindow& aw) {
+        const auto& s = d.test_signals[(size_t) i];
+        aw.addTextEditor("channels", juce::String(s.channels), "channels");
+        aw.addComboBox("type", kSignalTypes, "type");
+        aw.getComboBoxComponent("type")->setSelectedItemIndex(
+            std::max(0, kSignalTypes.indexOf(s.type)));
+        aw.addTextEditor("level_db",       juce::String(s.level_db),       "peak level (dBFS, <= 0)");
+        aw.addTextEditor("freq",           juce::String(s.freq),           "sine frequency (Hz)");
+        aw.addTextEditor("f0",             juce::String(s.f0),             "sweep start (Hz)");
+        aw.addTextEditor("f1",             juce::String(s.f1),             "sweep end (Hz)");
+        aw.addTextEditor("length_seconds", juce::String(s.length_seconds), "sweep length (s)");
+        aw.addTextEditor("repeat_seconds", juce::String(s.repeat_seconds), "repeat every (s; 0 = once)");
+        aw.addTextEditor("seed",           juce::String(s.seed),           "noise seed");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.test_signals[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        s.channels = std::max(1, read_int(aw, "channels", s.channels));
+        const int t = aw.getComboBoxComponent("type")->getSelectedItemIndex();
+        if (t >= 0) s.type = kSignalTypes[t];
+        // Out-of-range values are reported when the graph is built.
+        s.level_db       = read_double(aw, "level_db",       s.level_db);
+        s.freq           = read_double(aw, "freq",           s.freq);
+        s.f0             = read_double(aw, "f0",             s.f0);
+        s.f1             = read_double(aw, "f1",             s.f1);
+        s.length_seconds = read_double(aw, "length_seconds", s.length_seconds);
+        s.repeat_seconds = read_double(aw, "repeat_seconds", s.repeat_seconds);
+        s.seed = juce::jlimit<juce::int64>(0, 0xFFFFFFFFLL,
+            aw.getTextEditorContents("seed").getLargeIntValue());
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject&) {
+        const auto& s = d.test_signals[(size_t) i];
+        MH_SignalParams p{};
+        p.type           = (MH_SignalType) std::max(0, kSignalTypes.indexOf(s.type));
+        p.level_db       = s.level_db;
+        p.freq           = s.freq;
+        p.f0             = s.f0;
+        p.f1             = s.f1;
+        p.length_seconds = s.length_seconds;
+        p.repeat_seconds = s.repeat_seconds;
+        p.seed           = (unsigned int) s.seed;
+        char err[256] = {0};
+        auto nid = mh_graph_add_signal(g.handle(), s.channels, &p,
+                                       err, sizeof(err));
+        if (nid < 0)
+            throw project::ProjectError(("test_signal " + s.id + ": "
+                + juce::String(static_cast<const char*>(err))).toStdString());
+        id_to_node[s.id.toStdString()] = nid;
+    };
+    return e;
+}
+
+//============================================================
 // Transport-driven kinds: metronome, midi_clock
 //============================================================
 
@@ -1749,6 +2141,205 @@ static MH_NodeId addProcessor(minihost::PluginGraph& g, const juce::String& id,
         throw project::ProjectError(("midi processor " + id + ": "
             + juce::String(static_cast<const char*>(err))).toStdString());
     return nid;
+}
+
+static MH_NodeId addProcessorEx(minihost::PluginGraph& g, const juce::String& id,
+                                const MH_MidiProcessorParamsEx& params)
+{
+    char err[256] = {0};
+    auto nid = mh_graph_add_midi_processor_ex(
+        g.handle(), &params, err, sizeof(err));
+    if (nid < 0)
+        throw project::ProjectError(("midi processor " + id + ": "
+            + juce::String(static_cast<const char*>(err))).toStdString());
+    return nid;
+}
+
+NodeKindEntry makeMidiChannelMap()
+{
+    NodeKindEntry e;
+    e.kind_string = "midi_channel_map";
+    e.colour      = palette::kMidi;
+    e.count       = count_of  <&ProjectDocument::midi_channel_maps>;
+    e.id_at       = id_of     <&ProjectDocument::midi_channel_maps>;
+    e.erase_by_id = erase_of  <&ProjectDocument::midi_channel_maps>;
+    e.is_midi_source = true;
+    e.is_midi_sink   = true;
+    e.menu_label  = "Add MIDI Channel Map";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::MidiChannelMapNodeSpec s;
+        s.id = id;
+        if (n.getDynamicObject()->hasProperty("map"))
+        {
+            const auto* arr = n["map"].getArray();
+            if (arr == nullptr || arr->size() != 16)
+                throw project::ProjectError("map must be a list of 16 integers");
+            for (int i = 0; i < 16; ++i)
+            {
+                const auto& v = arr->getReference(i);
+                if (!(v.isInt() || v.isInt64()))
+                    throw project::ProjectError("map must be a list of 16 integers");
+                s.map[(size_t) i] = (int) v;
+            }
+        }
+        d.midi_channel_maps.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.midi_channel_maps) {
+            auto* o = new juce::DynamicObject();
+            juce::Array<juce::var> m;
+            for (int v : n.map) m.add(v);
+            o->setProperty("map", m);
+            push(o, "midi_channel_map", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.midi_channel_maps[(size_t) i];
+        // Only the channels that change, as "in>out" or "in off".
+        juce::StringArray parts;
+        for (int c = 0; c < 16; ++c)
+            if (s.map[(size_t) c] != c)
+                parts.add(juce::String(c) + (s.map[(size_t) c] < 0
+                    ? juce::String(" off") : ">" + juce::String(s.map[(size_t) c])));
+        return CanvasNodeInfo{
+            s.id + "\n(ch map" + (parts.isEmpty() ? juce::String()
+                                                  : " " + parts.joinIntoString(" ")) + ")",
+            1, 1
+        };
+    };
+    e.channels_for = [](const ProjectDocument&, int, bool){ return -1; };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::MidiChannelMapNodeSpec s;
+        s.id = uniqueId(d, "chmap");
+        d.midi_channel_maps.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("MIDI channel map");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i,
+                       juce::AlertWindow& aw) {
+        const auto& s = d.midi_channel_maps[(size_t) i];
+        juce::StringArray m;
+        for (int v : s.map) m.add(juce::String(v));
+        aw.addTextEditor("map", m.joinIntoString(" "),
+                         "output channel for input channels 0-15 (-1 drops)");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.midi_channel_maps[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        // Missing trailing entries keep their value; each is clamped.
+        auto tokens = juce::StringArray::fromTokens(
+            aw.getTextEditorContents("map"), " ,", "");
+        tokens.removeEmptyStrings();
+        for (int c = 0; c < 16 && c < tokens.size(); ++c)
+            s.map[(size_t) c] = std::clamp(tokens[c].getIntValue(), -1, 15);
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject&) {
+        const auto& s = d.midi_channel_maps[(size_t) i];
+        MH_MidiProcessorParamsEx p{};
+        p.base.op = MH_MIDI_OP_CHANNEL_MAP;
+        for (int c = 0; c < 16; ++c) p.channel_map[c] = s.map[(size_t) c];
+        id_to_node[s.id.toStdString()] = addProcessorEx(g, s.id, p);
+    };
+    return e;
+}
+
+NodeKindEntry makeMidiCcMap()
+{
+    NodeKindEntry e;
+    e.kind_string = "midi_cc_map";
+    e.colour      = palette::kMidi;
+    e.count       = count_of  <&ProjectDocument::midi_cc_maps>;
+    e.id_at       = id_of     <&ProjectDocument::midi_cc_maps>;
+    e.erase_by_id = erase_of  <&ProjectDocument::midi_cc_maps>;
+    e.is_midi_source = true;
+    e.is_midi_sink   = true;
+    e.menu_label  = "Add MIDI CC Map";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        project::MidiCcMapNodeSpec s;
+        s.id      = id;
+        s.src_cc  = prop_int(n, "src_cc",  s.src_cc);
+        s.dst_cc  = prop_int(n, "dst_cc",  s.dst_cc);
+        s.out_min = prop_int(n, "out_min", s.out_min);
+        s.out_max = prop_int(n, "out_max", s.out_max);
+        d.midi_cc_maps.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.midi_cc_maps) {
+            auto* o = new juce::DynamicObject();
+            o->setProperty("src_cc",  n.src_cc);
+            o->setProperty("dst_cc",  n.dst_cc);
+            o->setProperty("out_min", n.out_min);
+            o->setProperty("out_max", n.out_max);
+            push(o, "midi_cc_map", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.midi_cc_maps[(size_t) i];
+        return CanvasNodeInfo{
+            s.id + "\n(CC " + juce::String(s.src_cc) + ">" + juce::String(s.dst_cc)
+              + ", " + juce::String(s.out_min) + ".." + juce::String(s.out_max) + ")",
+            1, 1
+        };
+    };
+    e.channels_for = [](const ProjectDocument&, int, bool){ return -1; };
+
+    e.menu_add = [](ProjectDocument& d) {
+        project::MidiCcMapNodeSpec s;
+        s.id = uniqueId(d, "ccmap");
+        d.midi_cc_maps.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("MIDI CC map");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i,
+                       juce::AlertWindow& aw) {
+        const auto& s = d.midi_cc_maps[(size_t) i];
+        aw.addTextEditor("src_cc",  juce::String(s.src_cc),  "source CC (0-127)");
+        aw.addTextEditor("dst_cc",  juce::String(s.dst_cc),  "output CC (0-127)");
+        aw.addTextEditor("out_min", juce::String(s.out_min), "value at 0 (0-127)");
+        aw.addTextEditor("out_max", juce::String(s.out_max), "value at 127 (0-127)");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.midi_cc_maps[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        s.src_cc  = std::clamp(read_int(aw, "src_cc",  s.src_cc),  0, 127);
+        s.dst_cc  = std::clamp(read_int(aw, "dst_cc",  s.dst_cc),  0, 127);
+        s.out_min = std::clamp(read_int(aw, "out_min", s.out_min), 0, 127);
+        s.out_max = std::clamp(read_int(aw, "out_max", s.out_max), 0, 127);
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject&) {
+        const auto& s = d.midi_cc_maps[(size_t) i];
+        MH_MidiProcessorParamsEx p{};
+        p.base.op  = MH_MIDI_OP_CC_MAP;
+        p.src_cc   = s.src_cc;
+        p.dst_cc   = s.dst_cc;
+        p.out_min  = s.out_min;
+        p.out_max  = s.out_max;
+        id_to_node[s.id.toStdString()] = addProcessorEx(g, s.id, p);
+    };
+    return e;
 }
 
 NodeKindEntry makeMidiFilter()
@@ -2083,6 +2674,8 @@ const std::vector<NodeKindEntry>& nodeRegistry()
         v.push_back(makeDeviceOutput());
         v.push_back(makeDeviceInput());
         v.push_back(makeMeter());
+        v.push_back(makeScope());
+        v.push_back(makeMidiMonitor());
         v.push_back(makeGain());
         v.push_back(makeBus());
         v.push_back(makeAudioPort<&ProjectDocument::audio_inlets>("audio_inlet", true));
@@ -2090,11 +2683,15 @@ const std::vector<NodeKindEntry>& nodeRegistry()
         v.push_back(makePickChannel());
         v.push_back(makeMergeChannels());
         v.push_back(makeMetronome());
+        v.push_back(makeDelay());
+        v.push_back(makeTestSignal());
         v.push_back(makeMidiClock());
         v.push_back(makeSequencer());
         v.push_back(makeMidiFilter());
         v.push_back(makeMidiTranspose());
         v.push_back(makeMidiVelocityCurve());
+        v.push_back(makeMidiChannelMap());
+        v.push_back(makeMidiCcMap());
         v.push_back(makeMidiMerge());
         v.push_back(makeMidiPort<&ProjectDocument::midi_inlets>("midi_inlet", true));
         v.push_back(makeMidiPort<&ProjectDocument::midi_outlets>("midi_outlet", false));

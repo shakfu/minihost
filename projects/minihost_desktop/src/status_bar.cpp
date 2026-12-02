@@ -115,6 +115,9 @@ void StatusBar::timerCallback()
         else
             segs.push_back({ kGreen, name + ", "
                 + juce::String((int) e->projectSampleRate()) + " Hz" });
+        if (const auto mutes = e->protectMuteCount(); mutes > 0)
+            segs.push_back({ kAmber, "Output muted " + juce::String(mutes)
+                + "x: NaN or infinite samples" });
 
         const double sr  = std::max(1.0, e->projectSampleRate());
         const juce::String pos = formatTime((double) e->positionSamples() / sr)
