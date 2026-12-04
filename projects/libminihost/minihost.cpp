@@ -33,6 +33,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -549,6 +550,7 @@ struct MH_Plugin
     // and pushed the sidechain past the channels the plugin actually reads.
     int totalInCh = 0;
     std::string path;     // plugin file path passed to mh_open / mh_open_ex
+    std::string lv2Bundle;  // key in Lv2OpenBundles while this instance is open
 
     // Single processing buffer sized to max(totalInCh, outCh) channels.
     // JUCE's processBlock contract requires the buffer to have enough channels
@@ -585,6 +587,8 @@ struct MH_Session
 {
     std::mutex mtx;
     AudioPluginFormatManager fm;
+    // LV2 bundle path -> (latest mtime, total size) when this world first read it.
+    std::map<std::string, std::pair<int64, int64>> lv2Stamps;
 };
 
 static void setErr(char* buf, size_t n, const String& msg)
@@ -678,9 +682,23 @@ extern "C" MH_Plugin* mh_open(const char* plugin_path,
                       err_buf, err_buf_size);
 }
 
+// Open instances per LV2 bundle path, with the code stamp they loaded. dlopen
+// of a path returns the image already loaded even if the file was replaced, so
+// an open of a rebuilt bundle would run the old code while one is open.
+struct Lv2OpenBundles
+{
+    struct Entry { std::pair<int64, int64> stamp; int open = 0; };
+    std::mutex m;
+    std::map<std::string, Entry> byPath;
+
+    // Leaked: mh_close may run during static destruction.
+    static Lv2OpenBundles& get() { static auto* r = new Lv2OpenBundles(); return *r; }
+};
+
 extern "C" void mh_close(MH_Plugin* p)
 {
     if (! p) return;
+    const std::string lv2Bundle = p->lv2Bundle;
     // Destruction is thread-affine to JUCE's message thread, same as
     // construction. Marshal there when enabled (inline no-op otherwise).
     MinihostMessageThread::instance().run([&]()
@@ -692,6 +710,15 @@ extern "C" void mh_close(MH_Plugin* p)
         }
         delete p;
     });
+    // After the delete, which unloads the binary once no instance holds it.
+    if (! lv2Bundle.empty())
+    {
+        auto& r = Lv2OpenBundles::get();
+        std::lock_guard<std::mutex> lock(r.m);
+        auto it = r.byPath.find(lv2Bundle);
+        if (it != r.byPath.end() && --it->second.open <= 0)
+            r.byPath.erase(it);
+    }
 }
 
 extern "C" const char* mh_get_path(const MH_Plugin* p)
@@ -1035,6 +1062,24 @@ extern "C" int mh_get_param_info(MH_Plugin* p, int index, MH_ParamInfo* out_info
     return result;
 }
 
+static bool isLv2(const MH_Plugin* p)
+{
+    return p->inst->getPluginDescription().pluginFormatName == "LV2";
+}
+
+// JUCE's LV2 host queues setValue and writes it to the control port at the
+// start of processBlock, but saves state from the ports. A zero-frame block
+// (which LV2 requires plugins to accept) writes the queue out. Class-3
+// callers only: it runs the plugin.
+static void flushLv2Params(MH_Plugin* p)
+{
+    if (!isLv2(p)) return;
+    AudioBuffer<float> none(p->processBuf.getArrayOfWritePointers(),
+                            p->processBuf.getNumChannels(), 0);
+    MidiBuffer midi;
+    p->inst->processBlock(none, midi);
+}
+
 extern "C" int mh_get_state_size(MH_Plugin* p)
 {
     if (!p || !p->inst) return 0;
@@ -1045,6 +1090,7 @@ extern "C" int mh_get_state_size(MH_Plugin* p)
         // seconds) and let the state change between the two, so the second
         // dump could outgrow the buffer sized by the first.
         std::lock_guard<std::mutex> lock(p->stateMutex);
+        flushLv2Params(p);
         p->stateSnapshot.reset();
         p->inst->getStateInformation(p->stateSnapshot);
         p->haveStateSnapshot = true;
@@ -1062,7 +1108,10 @@ extern "C" int mh_get_state(MH_Plugin* p, void* buffer, int buffer_size)
         if (p->haveStateSnapshot)
             mb.swapWith(p->stateSnapshot);
         else
+        {
+            flushLv2Params(p);
             p->inst->getStateInformation(mb);
+        }
         p->haveStateSnapshot = false;
 
         if ((int) mb.getSize() > buffer_size)
@@ -1394,7 +1443,18 @@ extern "C" int mh_reset(MH_Plugin* p)
     return runOnMsg([&]() -> int
     {
         std::lock_guard<std::mutex> lock(p->stateMutex);
-        p->inst->reset();
+        if (isLv2(p))
+        {
+            // JUCE's LV2 instance has no reset(). LV2 resets a plugin on
+            // activate, which JUCE reaches only through prepareToPlay; it
+            // carries state across from the ports, hence the flush.
+            flushLv2Params(p);
+            p->inst->releaseResources();
+            p->inst->setRateAndBufferSizeDetails(p->sampleRate, p->maxBlockSize);
+            p->inst->prepareToPlay(p->sampleRate, p->maxBlockSize);
+        }
+        else
+            p->inst->reset();
         return 1;
     });
 }
@@ -1410,8 +1470,12 @@ extern "C" int mh_set_non_realtime(MH_Plugin* p, int non_realtime)
     });
 }
 
-// Populate a format manager with all supported plugin formats.
-static void initFormatManager(AudioPluginFormatManager& fm)
+// Populate a format manager with the supported plugin formats. Building the
+// LV2 format costs about 23 ms (a lilv world, its spec bundles written to a
+// temporary folder); the others cost nothing measurable. One-shot calls that
+// cannot involve LV2 skip it. A shared LV2 format is not used: lilv ignores a
+// second bundle declaring a plugin URI it already holds.
+static void initFormatManager(AudioPluginFormatManager& fm, bool withLv2 = true)
 {
     fm.addFormat(std::make_unique<VST3Format>());
    #if JUCE_MAC
@@ -1421,8 +1485,31 @@ static void initFormatManager(AudioPluginFormatManager& fm)
     // first format that recognises a file wins.
     fm.addFormat(minihost::clapfmt::createFormat());
    #if JUCE_PLUGINHOST_LV2
-    fm.addFormat(std::make_unique<LV2Format>());
+    if (withLv2)
+        fm.addFormat(std::make_unique<LV2Format>());
+   #else
+    (void) withLv2;
    #endif
+}
+
+// JUCE's LV2PluginFormat::fileMightContainThisPluginType: a ".lv2" suffix or a
+// URI scheme (RFC 3986: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"). An
+// absolute path needs the suffix: JUCE reads "C:" in a Windows path as a scheme.
+static bool mightBeLv2(const char* path)
+{
+    if (path == nullptr) return false;
+    const String s = String::fromUTF8(path);
+    if (s.endsWith(".lv2")) return true;
+    if (File::isAbsolutePath(s)) return false;
+    if (s.isEmpty() || ! CharacterFunctions::isLetter(s[0])) return false;
+    for (int i = 1; i < s.length(); ++i)
+    {
+        const auto c = s[i];
+        if (c == ':') return true;
+        if (! (CharacterFunctions::isLetterOrDigit(c) || c == '+' || c == '-' || c == '.'))
+            return false;
+    }
+    return false;
 }
 
 // Internal probe using an existing format manager (avoids recreating one per call).
@@ -1520,14 +1607,137 @@ static int probeWithFm(AudioPluginFormatManager& fm,
     });
 }
 
+// A format manager shared across calls (a session, or one scan) keeps one lilv
+// world, and lilv ignores a second bundle declaring a plugin URI it already
+// holds, so that bundle is not found. Retrying it in a private world finds it.
+// Unloading the first bundle instead would let lilv repoint the plugin object
+// that the first bundle's live instances use at the second bundle's binary.
+static bool isLv2Bundle(const char* path)
+{
+    return path != nullptr && File(String::fromUTF8(path)).hasFileExtension(".lv2");
+}
+
+static std::pair<int64, int64> bundleStamp(const File& bundle)
+{
+    int64 latest = bundle.getLastModificationTime().toMilliseconds(), size = 0;
+    for (const auto& e : RangedDirectoryIterator(bundle, true, "*", File::findFiles))
+    {
+        latest = jmax(latest, e.getModificationTime().toMilliseconds());
+        size += e.getFileSize();
+    }
+    return { latest, size };
+}
+
+// The same over a bundle's non-ttl files: its code.
+static std::pair<int64, int64> codeStamp(const File& bundle)
+{
+    int64 latest = 0, size = 0;
+    for (const auto& e : RangedDirectoryIterator(bundle, true, "*", File::findFiles))
+        if (! e.getFile().hasFileExtension(".ttl"))
+        {
+            latest = jmax(latest, e.getModificationTime().toMilliseconds());
+            size += e.getFileSize();
+        }
+    return { latest, size };
+}
+
+// lilv reads a plugin's data once, and reloading its bundle adds triples to
+// the old ones. A bundle changed since this world first read it goes private.
+static bool sharedWorldMayServe(MH_Session& s, const char* path)
+{
+    if (! isLv2Bundle(path)) return true;
+    const File bundle(String::fromUTF8(path));
+    const auto now = bundleStamp(bundle);
+    const auto [it, added] = s.lv2Stamps.emplace(bundle.getFullPathName().toStdString(), now);
+    return added || it->second == now;
+}
+
+// Caller holds s.mtx.
+static int probeWithSession(MH_Session& s,
+                            const char* plugin_path,
+                            MH_PluginDesc* out_desc,
+                            char* err_buf,
+                            size_t err_buf_size)
+{
+    if (sharedWorldMayServe(s, plugin_path)
+        && probeWithFm(s.fm, plugin_path, out_desc, err_buf, err_buf_size))
+        return 1;
+    if (! isLv2Bundle(plugin_path))
+        return 0;
+    AudioPluginFormatManager own;
+    initFormatManager(own);
+    return probeWithFm(own, plugin_path, out_desc, err_buf, err_buf_size);
+}
+
+#if JUCE_PLUGINHOST_LV2
+// Serves one-shot probes, opens and scans of LV2 bundles: building the LV2
+// format costs about 23 ms. Sharing a world with live instances relies on the
+// MINIHOST_LV2_KEEP_LOADED lilv patch (scripts/download_juce.py). Destroyed at
+// exit, which deletes JUCE's temporary LV2 spec folder.
+static MH_Session& sharedLv2Session()
+{
+    struct Shared : MH_Session { Shared() { initFormatManager(fm); } };
+    static Shared s;
+    return s;
+}
+#endif
+
 extern "C" int mh_probe(const char* plugin_path,
                         MH_PluginDesc* out_desc,
                         char* err_buf,
                         size_t err_buf_size)
 {
+   #if JUCE_PLUGINHOST_LV2
+    if (isLv2Bundle(plugin_path))
+    {
+        auto& s = sharedLv2Session();
+        std::lock_guard<std::mutex> lock(s.mtx);
+        return probeWithSession(s, plugin_path, out_desc, err_buf, err_buf_size);
+    }
+   #endif
     AudioPluginFormatManager fm;
-    initFormatManager(fm);
+    initFormatManager(fm, mightBeLv2(plugin_path));
     return probeWithFm(fm, plugin_path, out_desc, err_buf, err_buf_size);
+}
+
+static Array<File> findPluginFiles(const File& dir)
+{
+    Array<File> files;
+    // A .vst3 is a bundle directory on macOS, but on Windows and Linux it is
+    // very often a single shared library file -- searching only for
+    // directories made every such plugin invisible to scanning.
+    dir.findChildFiles(files, File::findFilesAndDirectories, true, "*.vst3");
+   #if JUCE_MAC
+    dir.findChildFiles(files, File::findDirectories, true, "*.component");
+   #endif
+   #if JUCE_PLUGINHOST_LV2
+    dir.findChildFiles(files, File::findDirectories, true, "*.lv2");
+   #endif
+    // CLAP: a bundle directory on macOS, a single file elsewhere.
+    dir.findChildFiles(files, File::findFilesAndDirectories, true, "*.clap");
+    return files;
+}
+
+// Caller holds s.mtx.
+static int probePluginFiles(MH_Session& s,
+                            const Array<File>& files,
+                            MH_ScanCallback callback,
+                            void* user_data)
+{
+    int count = 0;
+    for (const auto& pluginFile : files)
+    {
+        MH_PluginDesc desc;
+        char errBuf[256];
+        const auto path = pluginFile.getFullPathName();
+        if (probeWithSession(s, path.toRawUTF8(), &desc, errBuf, sizeof(errBuf)))
+        {
+            std::snprintf(desc.path, sizeof(desc.path), "%s", path.toRawUTF8());
+            callback(&desc, user_data);
+            ++count;
+        }
+    }
+    return count;
 }
 
 extern "C" int mh_param_to_text(MH_Plugin* p, int index, float value, char* buf, size_t buf_size)
@@ -1876,6 +2086,76 @@ static MH_Plugin* createPluginWithFm(AudioPluginFormatManager& fm,
     return result;
 }
 
+static MH_Plugin* openWithSessionOrOwn(MH_Session& s,
+                                       const char* plugin_path,
+                                       double sample_rate,
+                                       int max_block_size,
+                                       int main_in_ch,
+                                       int main_out_ch,
+                                       int sidechain_in_ch,
+                                       char* err_buf,
+                                       size_t err_buf_size)
+{
+    if (sharedWorldMayServe(s, plugin_path))
+        if (auto* p = createPluginWithFm(s.fm, plugin_path, sample_rate, max_block_size,
+                                         main_in_ch, main_out_ch, sidechain_in_ch,
+                                         err_buf, err_buf_size))
+            return p;
+    if (! isLv2Bundle(plugin_path))
+        return nullptr;
+    // The instance keeps its private world alive.
+    AudioPluginFormatManager own;
+    initFormatManager(own);
+    return createPluginWithFm(own, plugin_path, sample_rate, max_block_size,
+                              main_in_ch, main_out_ch, sidechain_in_ch,
+                              err_buf, err_buf_size);
+}
+
+// Caller holds s.mtx. See probeWithSession and Lv2OpenBundles.
+static MH_Plugin* openWithSession(MH_Session& s,
+                                  const char* plugin_path,
+                                  double sample_rate,
+                                  int max_block_size,
+                                  int main_in_ch,
+                                  int main_out_ch,
+                                  int sidechain_in_ch,
+                                  char* err_buf,
+                                  size_t err_buf_size)
+{
+    std::string key;
+    std::pair<int64, int64> stamp;
+    if (isLv2Bundle(plugin_path))
+    {
+        const File bundle(String::fromUTF8(plugin_path));
+        key = bundle.getFullPathName().toStdString();
+        stamp = codeStamp(bundle);
+        auto& r = Lv2OpenBundles::get();
+        std::lock_guard<std::mutex> lock(r.m);
+        const auto it = r.byPath.find(key);
+        if (it != r.byPath.end() && it->second.stamp != stamp)
+        {
+            setErr(err_buf, err_buf_size,
+                   "LV2 binary changed while " + String(it->second.open)
+                   + " instance(s) from this bundle are open; close them first, or the"
+                     " old code would run: " + String::fromUTF8(plugin_path));
+            return nullptr;
+        }
+    }
+    auto* p = openWithSessionOrOwn(s, plugin_path, sample_rate, max_block_size,
+                                   main_in_ch, main_out_ch, sidechain_in_ch,
+                                   err_buf, err_buf_size);
+    if (p != nullptr && ! key.empty())
+    {
+        auto& r = Lv2OpenBundles::get();
+        std::lock_guard<std::mutex> lock(r.m);
+        auto& e = r.byPath[key];
+        if (e.open == 0) e.stamp = stamp;
+        ++e.open;
+        p->lv2Bundle = key;
+    }
+    return p;
+}
+
 extern "C" MH_Plugin* mh_open_ex(const char* plugin_path,
                                  double sample_rate,
                                  int max_block_size,
@@ -1885,11 +2165,21 @@ extern "C" MH_Plugin* mh_open_ex(const char* plugin_path,
                                  char* err_buf,
                                  size_t err_buf_size)
 {
+   #if JUCE_PLUGINHOST_LV2
+    if (isLv2Bundle(plugin_path))
+    {
+        auto& s = sharedLv2Session();
+        std::lock_guard<std::mutex> lock(s.mtx);
+        return openWithSession(s, plugin_path, sample_rate, max_block_size,
+                               main_in_ch, main_out_ch, sidechain_in_ch,
+                               err_buf, err_buf_size);
+    }
+   #endif
     // Non-session entry point: build a one-shot format manager local
     // to this call. Callers wanting to amortize the registration cost
     // across many loads should use mh_session_open instead.
     AudioPluginFormatManager fm;
-    initFormatManager(fm);
+    initFormatManager(fm, mightBeLv2(plugin_path));
     return createPluginWithFm(fm, plugin_path, sample_rate, max_block_size,
                                main_in_ch, main_out_ch, sidechain_in_ch,
                                err_buf, err_buf_size);
@@ -1929,9 +2219,18 @@ extern "C" MH_Plugin* mh_open_desc(const char* pd_xml,
                                    char* err_buf,
                                    size_t err_buf_size)
 {
-    // One-shot format manager local to this call (mirrors mh_open_ex).
+    // One-shot format manager local to this call (mirrors mh_open_ex). A
+    // descriptor that does not parse keeps LV2; the open reports the error.
+    bool withLv2 = true;
+    if (pd_xml != nullptr)
+        if (auto xml = juce::parseXML(String::fromUTF8(pd_xml)))
+        {
+            PluginDescription d;
+            if (d.loadFromXml(*xml))
+                withLv2 = d.pluginFormatName == "LV2";
+        }
     AudioPluginFormatManager fm;
-    initFormatManager(fm);
+    initFormatManager(fm, withLv2);
     return createPluginFromDescWithFm(fm, pd_xml, sample_rate, max_block_size,
                                       requested_in_ch, requested_out_ch,
                                       /*sidechain_in_ch=*/0,
@@ -2066,6 +2365,7 @@ extern "C" int mh_get_program_state_size(MH_Plugin* p)
     return runOnMsg([&]() -> int
     {
         std::lock_guard<std::mutex> lock(p->stateMutex);
+        flushLv2Params(p);
         MemoryBlock mb;
         p->inst->getCurrentProgramStateInformation(mb);
         return (int) mb.getSize();
@@ -2078,6 +2378,7 @@ extern "C" int mh_get_program_state(MH_Plugin* p, void* buffer, int buffer_size)
     return runOnMsg([&]() -> int
     {
         std::lock_guard<std::mutex> lock(p->stateMutex);
+        flushLv2Params(p);
         MemoryBlock mb;
         p->inst->getCurrentProgramStateInformation(mb);
 
@@ -2210,49 +2511,21 @@ extern "C" int mh_scan_directory(const char* directory_path,
     if (!dir.exists() || !dir.isDirectory())
         return -1;
 
-    int count = 0;
-
-    // Find all .vst3 and .component files recursively
-    Array<File> pluginFiles;
-
-    // VST3 plugins. A .vst3 is a bundle *directory* on macOS, but on Windows
-    // and Linux it is very often a single shared library file -- searching only
-    // for directories made every such plugin invisible to scanning.
-    dir.findChildFiles(pluginFiles, File::findFilesAndDirectories, true, "*.vst3");
-
-    // AudioUnit plugins (.component bundles) - macOS only
-   #if JUCE_MAC
-    dir.findChildFiles(pluginFiles, File::findDirectories, true, "*.component");
-   #endif
-
-    // LV2 plugins (.lv2 bundles)
+    // The shared LV2 world if there is an LV2 bundle to probe, else a
+    // format manager without LV2 for this scan.
+    const auto files = findPluginFiles(dir);
    #if JUCE_PLUGINHOST_LV2
-    dir.findChildFiles(pluginFiles, File::findDirectories, true, "*.lv2");
-   #endif
-
-    // CLAP: a bundle directory on macOS, a single file elsewhere.
-    dir.findChildFiles(pluginFiles, File::findFilesAndDirectories, true, "*.clap");
-
-    // Create one format manager for the entire scan instead of one per plugin.
-    AudioPluginFormatManager fm;
-    initFormatManager(fm);
-
-    for (const auto& pluginFile : pluginFiles)
+    if (std::any_of(files.begin(), files.end(),
+                    [](const File& f) { return f.hasFileExtension(".lv2"); }))
     {
-        MH_PluginDesc desc;
-        char errBuf[256];
-
-        if (probeWithFm(fm, pluginFile.getFullPathName().toRawUTF8(), &desc, errBuf, sizeof(errBuf)))
-        {
-            std::snprintf(desc.path, sizeof(desc.path), "%s",
-                          pluginFile.getFullPathName().toRawUTF8());
-
-            callback(&desc, user_data);
-            ++count;
-        }
+        auto& s = sharedLv2Session();
+        std::lock_guard<std::mutex> lock(s.mtx);
+        return probePluginFiles(s, files, callback, user_data);
     }
-
-    return count;
+   #endif
+    MH_Session local;
+    initFormatManager(local.fm, false);
+    return probePluginFiles(local, files, callback, user_data);
 }
 
 extern "C" int mh_supports_double(MH_Plugin* p)
@@ -2475,7 +2748,7 @@ extern "C" int mh_open_async(const char* plugin_path,
 
 // Internal: factored out of mh_scan_directory so the session variant
 // can pass its own format manager.
-static int scanDirectoryWithFm(AudioPluginFormatManager& fm,
+static int scanDirectoryWithSession(MH_Session& s,
                                 const char* directory_path,
                                 MH_ScanCallback callback,
                                 void* user_data)
@@ -2487,36 +2760,7 @@ static int scanDirectoryWithFm(AudioPluginFormatManager& fm,
     if (!dir.exists() || !dir.isDirectory())
         return -1;
 
-    int count = 0;
-    Array<File> pluginFiles;
-
-    // See the note in mh_scan_directory: single-file .vst3 plugins are the norm
-    // off macOS, so files must be searched as well as directories.
-    dir.findChildFiles(pluginFiles, File::findFilesAndDirectories, true, "*.vst3");
-   #if JUCE_MAC
-    dir.findChildFiles(pluginFiles, File::findDirectories, true, "*.component");
-   #endif
-   #if JUCE_PLUGINHOST_LV2
-    dir.findChildFiles(pluginFiles, File::findDirectories, true, "*.lv2");
-   #endif
-    dir.findChildFiles(pluginFiles, File::findFilesAndDirectories, true, "*.clap");
-
-    for (const auto& pluginFile : pluginFiles)
-    {
-        MH_PluginDesc desc;
-        char errBuf[256];
-
-        if (probeWithFm(fm, pluginFile.getFullPathName().toRawUTF8(),
-                         &desc, errBuf, sizeof(errBuf)))
-        {
-            std::snprintf(desc.path, sizeof(desc.path), "%s",
-                          pluginFile.getFullPathName().toRawUTF8());
-            callback(&desc, user_data);
-            ++count;
-        }
-    }
-
-    return count;
+    return probePluginFiles(s, findPluginFiles(dir), callback, user_data);
 }
 
 extern "C" MH_Session* mh_session_create(char* err_buf, size_t err_buf_size)
@@ -2560,10 +2804,9 @@ extern "C" MH_Plugin* mh_session_open(MH_Session* session,
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(session->mtx);
-    return createPluginWithFm(session->fm, plugin_path,
-                               sample_rate, max_block_size,
-                               main_in_ch, main_out_ch, sidechain_in_ch,
-                               err_buf, err_buf_size);
+    return openWithSession(*session, plugin_path, sample_rate, max_block_size,
+                           main_in_ch, main_out_ch, sidechain_in_ch,
+                           err_buf, err_buf_size);
 }
 
 extern "C" MH_Plugin* mh_session_open_desc(MH_Session* session,
@@ -2600,8 +2843,8 @@ extern "C" int mh_session_probe(MH_Session* session,
         return 0;
     }
     std::lock_guard<std::mutex> lock(session->mtx);
-    return probeWithFm(session->fm, plugin_path, out_desc,
-                        err_buf, err_buf_size);
+    return probeWithSession(*session, plugin_path, out_desc,
+                            err_buf, err_buf_size);
 }
 
 extern "C" int mh_session_scan_directory(MH_Session* session,
@@ -2611,7 +2854,7 @@ extern "C" int mh_session_scan_directory(MH_Session* session,
 {
     if (!session) return -1;
     std::lock_guard<std::mutex> lock(session->mtx);
-    return scanDirectoryWithFm(session->fm, directory_path, callback, user_data);
+    return scanDirectoryWithSession(*session, directory_path, callback, user_data);
 }
 
 

@@ -17,7 +17,6 @@ from typing import (
     Optional,
     Protocol,
     Union,
-    cast,
     runtime_checkable,
 )
 
@@ -457,14 +456,14 @@ def render_midi_to_file(
             n = total - written
             if n <= 0:
                 break
-            block = cast(AudioBuffer, block[:, :n])
+            block = block[:, :n]
         audio[:, written : written + n] = block
         written += n
         if progress_callback is not None:
             progress_callback(min(written, total), total)
 
     if written < total:
-        audio = cast(AudioBuffer, audio[:, :written])  # trim
+        audio = audio[:, :written]  # trim
 
     if progress_callback is not None:
         progress_callback(audio.frames, audio.frames)
@@ -769,7 +768,7 @@ class MidiRenderer:
                 self._skip_remaining -= n
                 return None
             # AudioBuffer slice (copy) -- always contiguous, always c_contig.
-            result = cast(AudioBuffer, result[:, self._skip_remaining :])
+            result = result[:, self._skip_remaining :]
             self._skip_remaining = 0
 
         # Auto-tail detection runs against the post-skip (user-visible)
@@ -825,12 +824,12 @@ class MidiRenderer:
                 n = remaining - written
                 if n <= 0:
                     break
-                block = cast(AudioBuffer, block[:, :n])
+                block = block[:, :n]
             out[:, written : written + n] = block
             written += n
 
         if written < remaining:
-            out = cast(AudioBuffer, out[:, :written])  # trim
+            out = out[:, :written]  # trim
 
         if as_ is None or as_ is AudioBuffer:
             return out

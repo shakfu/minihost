@@ -1754,6 +1754,7 @@ def _cmd_process_batch(args, input_files):
     # Load plugin (or chain) once
     chain_spec = getattr(args, "chain", None)
     using_chain = chain_spec is not None
+    single = None  # the Plugin, when not using a chain
     if using_chain:
         try:
             plugin = minihost.load_chain(
@@ -1766,7 +1767,7 @@ def _cmd_process_batch(args, input_files):
             return 1
     else:
         try:
-            plugin = minihost.Plugin(
+            plugin = single = minihost.Plugin(
                 args.plugin,
                 sample_rate=sample_rate,
                 max_block_size=args.block_size,
@@ -1777,51 +1778,51 @@ def _cmd_process_batch(args, input_files):
             return 1
 
     # Load state / preset (skipped when using a chain spec)
-    if not using_chain and args.state:
+    if single is not None and args.state:
         try:
             with open(args.state, "rb") as f:
-                plugin.set_state(f.read())
+                single.set_state(f.read())
         except Exception as e:
             print(f"Warning: Could not load state: {e}", file=sys.stderr)
 
-    if not using_chain and args.vstpreset:
+    if single is not None and args.vstpreset:
         try:
-            _load_vstpreset(plugin, args.vstpreset)
+            _load_vstpreset(single, args.vstpreset)
         except (FileNotFoundError, ValueError, RuntimeError) as e:
             print(f"Error loading .vstpreset: {e}", file=sys.stderr)
             return 1
 
-    if not using_chain and args.preset is not None:
-        if args.preset < 0 or args.preset >= plugin.num_programs:
+    if single is not None and args.preset is not None:
+        if args.preset < 0 or args.preset >= single.num_programs:
             print(
-                f"Error: Preset {args.preset} out of range (0-{plugin.num_programs - 1})",
+                f"Error: Preset {args.preset} out of range (0-{single.num_programs - 1})",
                 file=sys.stderr,
             )
             return 1
-        plugin.program = args.preset
+        single.program = args.preset
 
     # Apply --param static overrides
-    if not using_chain and args.param:
+    if single is not None and args.param:
         from minihost.automation import parse_param_arg
 
         for param_str in args.param:
             try:
-                param_idx, value = parse_param_arg(param_str, plugin)
-                plugin.set_param(param_idx, value)
+                param_idx, value = parse_param_arg(param_str, single)
+                single.set_param(param_idx, value)
             except ValueError as e:
                 print(f"Error parsing --param: {e}", file=sys.stderr)
                 return 1
 
-    if not using_chain and args.non_realtime:
-        plugin.non_realtime = True
+    if single is not None and args.non_realtime:
+        single.non_realtime = True
 
-    if not using_chain and args.bpm:
-        plugin.set_transport(bpm=args.bpm, is_playing=True)
+    if single is not None and args.bpm:
+        single.set_transport(bpm=args.bpm, is_playing=True)
 
     # Save initial state for reset between files. Chains don't expose
     # get_state, so skip the snapshot -- the chain spec is the canonical
     # initial state and per-file reset is handled by the inner plugins.
-    initial_state = plugin.get_state() if not using_chain else None
+    initial_state = single.get_state() if single is not None else None
 
     label = chain_spec if using_chain else args.plugin
     print(f"Batch processing {len(input_files)} file(s) through {label}")
@@ -1841,9 +1842,9 @@ def _cmd_process_batch(args, input_files):
         # Reset plugin state between files. PluginChain doesn't expose
         # reset/set_state; each inner plugin is expected to recover via
         # its own DSP reset on the first audio block.
-        if not using_chain:
-            plugin.reset()
-            plugin.set_state(initial_state)
+        if single is not None and initial_state is not None:
+            single.reset()
+            single.set_state(initial_state)
 
         ret = _process_single_file(
             plugin,

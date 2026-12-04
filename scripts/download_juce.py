@@ -50,6 +50,24 @@ JUCE_DIR = Path(os.environ.get("JUCE_DIR", PROJECT_ROOT / "thirdparty" / "JUCE")
 # The patch caps the depth; a deeper packet raises OSCFormatError, which the
 # receiver already catches and drops.
 #
+# JUCE loads its embedded LV2 spec bundles after lilv has built its plugin-class
+# list, so a plugin's class is unknown unless lv2core is also installed on a
+# default path, and it resolves to lv2:Plugin. An lv2:InstrumentPlugin then
+# probes as a non-instrument. lilv_world_load_bundle only registers a spec, so
+# the patch parses lv2core alone, where every plugin class is defined, and then
+# rebuilds the list. Parsing all specs cost 3.5 ms per format construction.
+# Reparsing a file adds nothing: the model is a set, and lilv skips known classes.
+#
+# A bundle declaring a plugin URI already loaded from another bundle broke a
+# shared lilv world two ways. At a higher lv2:minorVersion, lilv replaced the
+# loaded plugin and reused its object, so a live instance's next
+# re-instantiation (an LV2 reset or rate change) loaded the other binary.
+# Otherwise lilv ignored the plugin but kept the bundle's triples, and the
+# loaded plugin's next reload read the duplicate's rdfs:seeAlso files as its
+# own. The patch ignores such a bundle at any version and drops its triples, as
+# lilv does for an older version; minihost loads it in a private world. Among
+# installed copies, the first path searched now wins over the highest version.
+#
 # Each file's marker shows it is patched, which makes this idempotent. An
 # anchor that no longer matches is a hard error: that is how a JUCE bump which
 # moves the code gets noticed rather than silently dropping the patch.
@@ -58,6 +76,27 @@ OSC_MAX_BUNDLE_DEPTH = 16
 
 # path -> (marker, [(anchor, replacement), ...])
 JUCE_PATCHES = {
+    "modules/juce_audio_processors_headless/format_types/LV2_SDK/lilv/src/world.c": (
+        "MINIHOST_LV2_KEEP_LOADED",
+        [(
+            "    // Compare versions\n",
+            "    // MINIHOST_LV2_KEEP_LOADED: patched in by scripts/download_juce.py.\n"
+            "    // Ignore a bundle declaring a URI loaded from another bundle, at any\n"
+            "    // version, and drop its triples so no query or reload reads them.\n"
+            "    LILV_WARNF(\"Ignoring bundle <%s>\\n\", sord_node_get_string(bundle_node));\n"
+            "    LILV_NOTEF(\"<%s> is already loaded from <%s>\\n\",\n"
+            "               sord_node_get_string(plug),\n"
+            "               sord_node_get_string(last_bundle->node));\n"
+            "    lilv_node_free(plugin_uri);\n"
+            "    sord_iter_free(plug_results);\n"
+            "    lilv_world_drop_graph(world, bundle_node);\n"
+            "    lilv_node_free(manifest);\n"
+            "    lilv_nodes_free(unload_uris);\n"
+            "    return;\n"
+            "\n"
+            "    // Compare versions\n",
+        )],
+    ),
     "modules/juce_events/native/juce_MessageQueue_mac.h": (
         "MINIHOST_PUMP_MODE",
         [
@@ -97,6 +136,23 @@ JUCE_PATCHES = {
                 "        MemoryInputStream input;\n"
                 f"        static constexpr int maxBundleDepth = {OSC_MAX_BUNDLE_DEPTH};  // MINIHOST_OSC_DEPTH\n"
                 "        int bundleDepth = 0;\n",
+            ),
+        ],
+    ),
+    "modules/juce_audio_processors_headless/format_types/juce_LV2PluginFormatImpl.h": (
+        "MINIHOST_LV2_CLASSES",
+        [
+            (
+                "                world->loadBundle (world->newFileUri (nullptr, pathString.toRawUTF8()));\n"
+                "            }\n",
+                "                world->loadBundle (world->newFileUri (nullptr, pathString.toRawUTF8()));\n"
+                "            }\n"
+                "\n"
+                "            // MINIHOST_LV2_CLASSES: patched in by scripts/download_juce.py.\n"
+                "            // loadBundle only registers a spec; parse lv2core, which holds\n"
+                "            // every plugin class, then rebuild the class list.\n"
+                "            world->loadResource (world->newUri (LV2_CORE_URI));\n"
+                "            world->loadPluginClasses();\n",
             ),
         ],
     ),

@@ -637,11 +637,11 @@ def load_project(project_path: str | Path) -> LoadedProject:
     # render duration before building the graph. numpy is loaded lazily
     # to preserve the numpy-optional invariant for users who never
     # call load_project.
-    np = _np() if inputs else None
     for n in inputs:
+        np = _np()
         if not n.source.exists():
             raise ProjectError(f"input source not found: {n.source}")
-        data, file_sr = audio_io.read_audio(n.source, as_=np.ndarray)  # type: ignore[union-attr]
+        data, file_sr = audio_io.read_audio(n.source, as_=np.ndarray)
         if int(file_sr) != int(sr):
             if not n.resample:
                 raise ProjectError(
@@ -657,7 +657,7 @@ def load_project(project_path: str | Path) -> LoadedProject:
                 f"input {n.id!r}: file has {data.shape[0]} channels, "
                 f"project declares {n.channels}"
             )
-        n.audio = np.ascontiguousarray(data, dtype=np.float32)  # type: ignore[union-attr]
+        n.audio = np.ascontiguousarray(data, dtype=np.float32)
 
     # Compute render length.
     if duration_seconds is not None:
@@ -738,7 +738,8 @@ def load_project(project_path: str | Path) -> LoadedProject:
         for live in silent_inputs:
             id_to_nodeid[live.id] = g.add_input(live.channels)
         for pl in plugins:
-            id_to_nodeid[pl.id] = g.add_plugin(pl.plugin)  # type: ignore[arg-type]
+            assert pl.plugin is not None  # opened above
+            id_to_nodeid[pl.id] = g.add_plugin(pl.plugin)
             if pl.bypass:
                 g.set_node_bypass(id_to_nodeid[pl.id], True)
         for mx in mixes:

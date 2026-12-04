@@ -503,7 +503,7 @@ def _iter_blocks(
             skip_remaining -= n
             continue
         if skip_remaining > 0:
-            produced = cast(AudioBuffer, produced[:, skip_remaining:])
+            produced = produced[:, skip_remaining:]
             skip_remaining = 0
 
         emit = produced.frames
@@ -511,7 +511,7 @@ def _iter_blocks(
             emit = out_frames - emitted
             if emit <= 0:
                 break
-            produced = cast(AudioBuffer, produced[:, :emit])
+            produced = produced[:, :emit]
 
         yield produced.copy() if copy else produced
         emitted += emit
@@ -757,7 +757,7 @@ def _maybe_duplicate_to_match(
         )
     expanded = AudioBuffer(required, src.frames)
     expanded[: src.channels, :] = src
-    last = cast(AudioBuffer, src[src.channels - 1 : src.channels, :])
+    last = src[src.channels - 1 : src.channels, :]
     for ch in range(src.channels, required):
         expanded[ch : ch + 1, :] = last
     return expanded

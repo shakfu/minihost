@@ -503,13 +503,36 @@ jobs:
       # The CLI binaries come along because this is the only job with both a
       # plugin and a CLI: build-cli has no plugin, so every plugin-gated CLI
       # test skips there.
+      # The gen-dsp LV2 fixtures build on Linux and macOS, the FX AU on macOS.
       - name: Build the test plugin fixtures and the CLIs
         shell: bash
         run: |
+          extra=""
+          case "$RUNNER_OS" in
+            Linux) extra="MinihostGendspGigaverb_LV2 MinihostGendspSynth_LV2" ;;
+            macOS) extra="MinihostGendspGigaverb_LV2 MinihostGendspSynth_LV2 MinihostTestFx_AU" ;;
+          esac
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DMINIHOST_BUILD_TEST_PLUGIN=ON
           cmake --build build --config Release \
             --target MinihostTestFx_VST3 MinihostTestSynth_VST3 minihost_c minihost_cpp \
-                     MinihostTestFx_CLAP MinihostTestSynth_CLAP
+                     MinihostTestFx_CLAP MinihostTestSynth_CLAP $extra
+
+      # CoreAudio lists an AU only from a Components folder. The runner is
+      # discarded after the job, so installing into it is safe. auval passing
+      # shows the registrar has listed it.
+      - name: Install the AU fixture
+        if: runner.os == 'macOS'
+        run: |
+          dest="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$dest"
+          cp -R build/projects/test_plugin/MinihostTestFx_artefacts/Release/AU/MinihostTestFx.component "$dest/"
+          codesign --force --sign - "$dest/MinihostTestFx.component"
+          for _ in $(seq 30); do
+            auval -v aumf Mtfx Mnhs > auval.log 2>&1 && break
+            sleep 2
+          done
+          auval -v aumf Mtfx Mnhs > auval.log 2>&1 || { tail -40 auval.log; exit 1; }
+          echo "MINIHOST_TEST_AU_FX=$dest/MinihostTestFx.component" >> "$GITHUB_ENV"
 
       - name: Install minihost
         run: pip install --verbose '.[numpy]' pytest
@@ -535,6 +558,12 @@ jobs:
           test -e "$MINIHOST_TEST_PLUGIN_FX"
           test -e "$MINIHOST_TEST_CLAP_FX"
           test -e "$MINIHOST_TEST_CLAP_SYNTH"
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            export MINIHOST_TEST_LV2_FX="$root/lv2_artefacts/Release/gigaverb.lv2"
+            export MINIHOST_TEST_LV2_SYNTH="$root/lv2_artefacts/Release/synth.lv2"
+            test -e "$MINIHOST_TEST_LV2_FX/manifest.ttl"
+            test -e "$MINIHOST_TEST_LV2_SYNTH/manifest.ttl"
+          fi
           python -m pytest tests/ -v -rs
 
   build-sdist:

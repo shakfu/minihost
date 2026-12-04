@@ -586,7 +586,9 @@ int mh_get_bus_info(MH_Plugin* p, int is_input, int bus_index, MH_BusInfo* out_i
 
 // Extended open with sidechain support
 // sidechain_in_ch: number of sidechain input channels (0 to disable)
-// returns NULL on failure
+// returns NULL on failure. Opening a ".lv2" bundle whose binary changed
+// while an instance from it is open fails: the loader would reuse the old
+// code. Close those instances first. mh_session_open does the same.
 MH_Plugin* mh_open_ex(const char* plugin_path,
                       double sample_rate,
                       int max_block_size,
@@ -774,9 +776,13 @@ int mh_open_async(const char* plugin_path,
 //
 // A session holds one JUCE AudioPluginFormatManager and reuses it
 // across many mh_session_* calls. The non-session entry points
-// (mh_open, mh_probe, mh_scan_directory) each construct and register
-// formats internally on every call; for multi-plugin and
-// directory-scanning workflows this is wasteful.
+// (mh_open, mh_probe, mh_scan_directory) construct formats per call,
+// except LV2, which costs about 23 ms to build: mh_open and mh_probe of
+// a ".lv2" bundle, and mh_scan_directory of a directory holding one,
+// share one process-wide LV2 world.
+// A session's LV2 format keeps one lilv world. A bundle declaring a plugin
+// URI that world already holds from another folder, or one changed since
+// the world read it, is loaded in a private world at the one-shot cost.
 //
 // All non-session entry points continue to work unchanged.
 //

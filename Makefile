@@ -39,10 +39,15 @@ rebuild: build
 # Build the deterministic VST3 and CLAP fixtures the signal tests load from
 # build/. Without this, a fixture change leaves a stale bundle that tests
 # still find.
+EXTRA_FIXTURES := MinihostGendspGigaverb_LV2 MinihostGendspSynth_LV2
+ifeq ($(shell uname),Darwin)
+EXTRA_FIXTURES += MinihostTestFx_AU
+endif
+
 fixtures: juce
 	@cmake -B build -DCMAKE_BUILD_TYPE=Release -DMINIHOST_BUILD_TEST_PLUGIN=ON
 	@cmake --build build --config Release --target MinihostTestFx_VST3 MinihostTestSynth_VST3 \
-		MinihostTestFx_CLAP MinihostTestSynth_CLAP
+		MinihostTestFx_CLAP MinihostTestSynth_CLAP $(EXTRA_FIXTURES)
 
 # Run Python tests
 test: build fixtures

@@ -98,3 +98,7 @@ sdist.include = ["thirdparty/JUCE"]
 # __init__ aggregation with interleaved setup is the standard exception.
 "__init__.py" = ["E402"]
 
+
+[tool.ty.analysis]
+# Optional extra minihost[touch]; cli.py degrades without it.
+allowed-unresolved-imports = ["py2tosc"]

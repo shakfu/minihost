@@ -9,6 +9,7 @@ process is used because the fixture reads the variable once per process.
 from __future__ import annotations
 
 import os
+import platform
 import subprocess
 import sys
 import textwrap
@@ -17,13 +18,30 @@ import pytest
 
 from cli_helpers import find_test_plugin
 
-FX = find_test_plugin("MinihostTestFx", "MINIHOST_TEST_PLUGIN_FX")
+VST3_FX = find_test_plugin("MinihostTestFx", "MINIHOST_TEST_PLUGIN_FX")
+# CoreAudio lists an AU only once it is installed, so it has no build-tree fallback.
+AU_FX = os.environ.get("MINIHOST_TEST_AU_FX")
 
-pytestmark = pytest.mark.skipif(
-    not FX,
-    reason="MinihostTestFx not built; set MINIHOST_TEST_PLUGIN_FX or "
-    "build with -DMINIHOST_BUILD_TEST_PLUGIN=ON",
-)
+FIXTURES = [
+    pytest.param(
+        VST3_FX,
+        id="vst3",
+        marks=pytest.mark.skipif(
+            not VST3_FX,
+            reason="MinihostTestFx not built; set MINIHOST_TEST_PLUGIN_FX or "
+            "build with -DMINIHOST_BUILD_TEST_PLUGIN=ON",
+        ),
+    ),
+    pytest.param(
+        AU_FX,
+        id="au",
+        marks=pytest.mark.skipif(
+            platform.system() != "Darwin" or not AU_FX,
+            reason="MinihostTestFx AU not installed; set MINIHOST_TEST_AU_FX to "
+            "the component copied into ~/Library/Audio/Plug-Ins/Components",
+        ),
+    ),
+]
 
 # Each line runs from the Python main thread, which is never the plugin
 # thread. Grouped by the C entry point they reach.
@@ -74,10 +92,11 @@ CONTROL_OPS = textwrap.dedent(
 )
 
 
-def test_control_ops_run_on_the_plugin_thread(tmp_path):
+@pytest.mark.parametrize("fx", FIXTURES)
+def test_control_ops_run_on_the_plugin_thread(fx, tmp_path):
     log = tmp_path / "affinity.log"
     env = {**os.environ, "MINIHOST_TEST_AFFINITY_LOG": str(log)}
-    script = f"FX = {FX!r}\n" + CONTROL_OPS
+    script = f"FX = {fx!r}\n" + CONTROL_OPS
     r = subprocess.run(
         [sys.executable, "-c", script],
         env=env,
