@@ -1978,6 +1978,115 @@ NodeKindEntry makeMidiClock()
     return e;
 }
 
+// The fields of one sequencer lane, shared by `sequencer` and the lanes
+// of `step_sequencer`. `channel` is read by the caller.
+static void parseSequencerLane(const juce::var& n, const juce::String& where,
+                               project::SequencerParams& p)
+{
+    p.steps    = prop_int   (n, "steps",    p.steps);
+    p.rate     = prop_double(n, "rate",     p.rate);
+    p.root     = prop_int   (n, "root",     p.root);
+    p.octaves  = prop_int   (n, "octaves",  p.octaves);
+    p.density  = prop_double(n, "density",  p.density);
+    p.gate     = prop_double(n, "gate",     p.gate);
+    p.vel_min  = prop_int   (n, "velocity_min", p.vel_min);
+    p.vel_max  = prop_int   (n, "velocity_max", p.vel_max);
+    p.mutate   = prop_double(n, "mutate",   p.mutate);
+    const double seed = prop_double(n, "seed", p.seed);
+    if (std::isfinite(seed))
+        p.seed = (uint32_t) (juce::int64) std::fmod(std::abs(seed), 4294967296.0);
+    p.hits     = prop_int   (n, "hits",     p.hits);
+    p.rotate   = prop_int   (n, "rotate",   p.rotate);
+    p.note     = prop_int   (n, "note",     p.note);
+    auto fail = [&](const juce::String& msg) {
+        throw project::ProjectError((where + ": " + msg).toStdString());
+    };
+    auto mode = [&](const char* field, const juce::StringArray& names,
+                    const char* dflt) {
+        const auto v = prop_string(n, field, dflt);
+        const int k = names.indexOf(v);
+        if (k < 0)
+            fail("unknown " + juce::String(field) + " '" + v + "' (one of "
+                 + names.joinIntoString(", ") + ")");
+        return k;
+    };
+    p.scale  = mode("scale",  project::scaleNames(),  "minor");
+    p.rhythm = mode("rhythm", project::rhythmNames(), "random");
+    p.pitch  = mode("pitch",  project::pitchNames(),  "scale");
+    const auto* obj = n.getDynamicObject();
+    if (obj->hasProperty("cells"))
+    {
+        const auto cells = n["cells"];
+        const auto text = cells.toString();
+        if (!cells.isString() || text.length() > MH_SEQUENCER_MAX_STEPS
+            || !text.containsOnly("x."))
+            fail("cells must be up to 64 of 'x' and '.'");
+        p.cells = 0;
+        for (int i = 0; i < text.length(); ++i)
+            if (text[i] == 'x') p.cells |= 1ull << i;
+    }
+    for (auto [field, dst] : { std::pair{ "cell_velocity", p.cell_velocity },
+                               std::pair{ "cell_note", p.cell_note } })
+    {
+        if (!obj->hasProperty(field)) continue;
+        const auto* arr = n[field].getArray();
+        bool ok = arr != nullptr && arr->size() <= MH_SEQUENCER_MAX_STEPS;
+        for (int i = 0; ok && i < arr->size(); ++i)
+        {
+            const auto& v = arr->getReference(i);
+            ok = (v.isInt() || v.isInt64()) && (int) v >= 0 && (int) v <= 127;
+            if (ok) dst[i] = (unsigned char) (int) v;
+        }
+        if (!ok) fail(juce::String(field) + " must be up to 64 integers in 0-127");
+    }
+    for (auto [field, dst] : { std::pair{ "mute", &p.mute }, std::pair{ "solo", &p.solo } })
+    {
+        if (!obj->hasProperty(field)) continue;
+        if (!n[field].isBool()) fail(juce::String(field) + " must be true or false");
+        *dst = (bool) n[field] ? 1 : 0;
+    }
+}
+
+static void writeSequencerLane(const project::SequencerParams& p,
+                               juce::DynamicObject& o)
+{
+    o.setProperty("steps",        p.steps);
+    o.setProperty("rate",         p.rate);
+    o.setProperty("root",         p.root);
+    o.setProperty("scale",        project::scaleNames()[p.scale]);
+    o.setProperty("octaves",      p.octaves);
+    o.setProperty("density",      p.density);
+    o.setProperty("gate",         p.gate);
+    o.setProperty("velocity_min", p.vel_min);
+    o.setProperty("velocity_max", p.vel_max);
+    o.setProperty("mutate",       p.mutate);
+    o.setProperty("seed",         (juce::int64) p.seed);
+    o.setProperty("rhythm",       project::rhythmNames()[p.rhythm]);
+    o.setProperty("hits",         p.hits);
+    o.setProperty("rotate",       p.rotate);
+    o.setProperty("pitch",        project::pitchNames()[p.pitch]);
+    o.setProperty("note",         p.note);
+    // Cells only when set, so files without hand-drawn steps stay short.
+    if (p.cells != 0)
+    {
+        juce::String text;
+        for (int i = 0; i < p.steps; ++i) text << ((p.cells >> i & 1u) ? "x" : ".");
+        o.setProperty("cells", text);
+    }
+    for (auto [field, src] : { std::pair{ "cell_velocity", p.cell_velocity },
+                               std::pair{ "cell_note", p.cell_note } })
+    {
+        int last = -1;
+        for (int i = 0; i < p.steps; ++i) if (src[i] != 0) last = i;
+        if (last < 0) continue;
+        juce::Array<juce::var> arr;
+        for (int i = 0; i <= last; ++i) arr.add((int) src[i]);
+        o.setProperty(field, arr);
+    }
+    if (p.mute) o.setProperty("mute", true);
+    if (p.solo) o.setProperty("solo", true);
+}
+
 NodeKindEntry makeSequencer()
 {
     NodeKindEntry e;
@@ -1993,47 +2102,17 @@ NodeKindEntry makeSequencer()
                  ProjectDocument& d, const juce::File&) {
         project::SequencerNodeSpec s;
         s.id = id;
-        auto& p = s.params;
-        p.steps    = prop_int   (n, "steps",    p.steps);
-        p.rate     = prop_double(n, "rate",     p.rate);
-        p.root     = prop_int   (n, "root",     p.root);
-        p.octaves  = prop_int   (n, "octaves",  p.octaves);
-        p.density  = prop_double(n, "density",  p.density);
-        p.gate     = prop_double(n, "gate",     p.gate);
-        p.vel_min  = prop_int   (n, "velocity_min", p.vel_min);
-        p.vel_max  = prop_int   (n, "velocity_max", p.vel_max);
-        p.mutate   = prop_double(n, "mutate",   p.mutate);
-        const double seed = prop_double(n, "seed", p.seed);
-        if (std::isfinite(seed))
-            p.seed = (uint32_t) (juce::int64) std::fmod(std::abs(seed), 4294967296.0);
-        p.channel  = prop_int   (n, "channel",  p.channel);
-        const auto scale = prop_string(n, "scale", "minor");
-        const int si = project::scaleNames().indexOf(scale);
-        if (si < 0)
-            throw project::ProjectError(("sequencer " + id + ": unknown scale '"
-                + scale + "' (one of " + project::scaleNames().joinIntoString(", ")
-                + ")").toStdString());
-        p.scale = (project::Scale) si;
-        project::clampSequencerParams(p);
+        parseSequencerLane(n, "sequencer " + id, s.params);
+        s.params.channel = prop_int(n, "channel", s.params.channel);
+        project::clampSequencerParams(s.params);
         d.sequencers.push_back(std::move(s));
     };
     e.serialize_all = [](const ProjectDocument& d,
                          NodeKindEntry::PushNodeFn& push) {
         for (const auto& n : d.sequencers) {
-            const auto& p = n.params;
             auto* o = new juce::DynamicObject();
-            o->setProperty("steps",        p.steps);
-            o->setProperty("rate",         p.rate);
-            o->setProperty("root",         p.root);
-            o->setProperty("scale",        project::scaleNames()[(int) p.scale]);
-            o->setProperty("octaves",      p.octaves);
-            o->setProperty("density",      p.density);
-            o->setProperty("gate",         p.gate);
-            o->setProperty("velocity_min", p.vel_min);
-            o->setProperty("velocity_max", p.vel_max);
-            o->setProperty("mutate",       p.mutate);
-            o->setProperty("seed",         (juce::int64) p.seed);
-            o->setProperty("channel",      p.channel);
+            writeSequencerLane(n.params, *o);
+            o->setProperty("channel", n.params.channel);
             push(o, "sequencer", n.id);
         }
     };
@@ -2045,7 +2124,11 @@ NodeKindEntry makeSequencer()
             if (std::abs(r.second - s.params.rate) < 1e-9) rate = r.first;
         return CanvasNodeInfo{
             s.id + "\n(sequencer " + juce::String(s.params.steps) + " x " + rate
-              + ", " + project::scaleNames()[(int) s.params.scale] + ")",
+              + (s.params.rhythm == MH_SEQ_RHYTHM_EUCLIDEAN
+                     ? ", " + juce::String(s.params.hits) + " hits" : juce::String())
+              + ", " + (s.params.pitch == MH_SEQ_PITCH_FIXED
+                            ? "note " + juce::String(s.params.note)
+                            : project::scaleNames()[s.params.scale]) + ")",
             0, 1
         };
     };
@@ -2074,8 +2157,15 @@ NodeKindEntry makeSequencer()
         aw.addComboBox("rate", rates, "step length");
         aw.getComboBoxComponent("rate")->setSelectedItemIndex(rate_idx);
         aw.addTextEditor("steps", juce::String(p.steps), "steps per pattern (1-64)");
+        aw.addComboBox("rhythm", project::rhythmNames(), "rhythm");
+        aw.getComboBoxComponent("rhythm")->setSelectedItemIndex(p.rhythm);
+        aw.addTextEditor("hits", juce::String(p.hits), "hits (euclidean rhythm)");
+        aw.addTextEditor("rotate", juce::String(p.rotate), "rotate (euclidean rhythm)");
+        aw.addComboBox("pitch", project::pitchNames(), "pitch");
+        aw.getComboBoxComponent("pitch")->setSelectedItemIndex(p.pitch);
+        aw.addTextEditor("note", juce::String(p.note), "note (fixed pitch, MIDI)");
         aw.addComboBox("scale", project::scaleNames(), "scale");
-        aw.getComboBoxComponent("scale")->setSelectedItemIndex((int) p.scale);
+        aw.getComboBoxComponent("scale")->setSelectedItemIndex(p.scale);
         aw.addTextEditor("root", juce::String(p.root), "root note (MIDI, 60 = C4)");
         aw.addTextEditor("octaves", juce::String(p.octaves), "octave range (1-4)");
         aw.addTextEditor("density", juce::String(p.density, 2),
@@ -2099,7 +2189,14 @@ NodeKindEntry makeSequencer()
         const int ri = aw.getComboBoxComponent("rate")->getSelectedItemIndex();
         if (ri >= 0) p.rate = project::sequencerRates()[(size_t) ri].second;
         const int si = aw.getComboBoxComponent("scale")->getSelectedItemIndex();
-        if (si >= 0) p.scale = (project::Scale) si;
+        if (si >= 0) p.scale = si;
+        const int rh = aw.getComboBoxComponent("rhythm")->getSelectedItemIndex();
+        if (rh >= 0) p.rhythm = rh;
+        const int pi = aw.getComboBoxComponent("pitch")->getSelectedItemIndex();
+        if (pi >= 0) p.pitch = pi;
+        p.hits    = read_int  (aw, "hits",    p.hits);
+        p.rotate  = read_int  (aw, "rotate",  p.rotate);
+        p.note    = read_int  (aw, "note",    p.note);
         p.steps   = read_int  (aw, "steps",   p.steps);
         p.root    = read_int  (aw, "root",    p.root);
         p.octaves = read_int  (aw, "octaves", p.octaves);
@@ -2122,6 +2219,115 @@ NodeKindEntry makeSequencer()
         const auto nid = g.addMidiInput();
         id_to_node[s.id.toStdString()] = nid;
         lp.sequencer_node_ids.push_back(nid);
+    };
+    return e;
+}
+
+NodeKindEntry makeStepSequencer()
+{
+    using project::StepSequencerNodeSpec;
+    NodeKindEntry e;
+    e.kind_string = "step_sequencer";
+    e.colour      = palette::kMidi;
+    e.visual_size = { 560.0f, 150.0f };
+    e.count       = count_of  <&ProjectDocument::step_sequencers>;
+    e.id_at       = id_of     <&ProjectDocument::step_sequencers>;
+    e.erase_by_id = erase_of  <&ProjectDocument::step_sequencers>;
+    e.is_midi_source = true;
+    e.menu_label  = "Add Step Sequencer";
+
+    e.parse = [](const juce::var& n, const juce::String& id,
+                 ProjectDocument& d, const juce::File&) {
+        StepSequencerNodeSpec s;
+        s.id      = id;
+        s.channel = std::clamp(prop_int(n, "channel", 1), 1, 16);
+        const auto* lanes = n["lanes"].getArray();
+        if (lanes == nullptr || lanes->isEmpty()
+            || lanes->size() > StepSequencerNodeSpec::kMaxLanes)
+            throw project::ProjectError(("step_sequencer " + id + ": needs 1-"
+                + juce::String(StepSequencerNodeSpec::kMaxLanes) + " lanes").toStdString());
+        for (int k = 0; k < lanes->size(); ++k)
+        {
+            const auto& lane = lanes->getReference(k);
+            const auto where = "step_sequencer '" + id + " lane " + juce::String(k) + "'";
+            if (lane.getDynamicObject() == nullptr)
+                throw project::ProjectError((where + ": a lane is an object").toStdString());
+            if (lane.getDynamicObject()->hasProperty("channel"))
+                throw project::ProjectError(
+                    (where + ": channel is set on the node, not a lane").toStdString());
+            project::SequencerParams p;
+            parseSequencerLane(lane, where, p);
+            p.channel = s.channel;
+            project::clampSequencerParams(p);
+            s.names.push_back(prop_string(lane, "name", {}));
+            s.lanes.push_back(p);
+        }
+        d.step_sequencers.push_back(std::move(s));
+    };
+    e.serialize_all = [](const ProjectDocument& d,
+                         NodeKindEntry::PushNodeFn& push) {
+        for (const auto& n : d.step_sequencers) {
+            auto* o = new juce::DynamicObject();
+            o->setProperty("channel", n.channel);
+            juce::Array<juce::var> lanes;
+            for (size_t k = 0; k < n.lanes.size(); ++k)
+            {
+                auto* lane = new juce::DynamicObject();
+                if (n.names[k].isNotEmpty()) lane->setProperty("name", n.names[k]);
+                writeSequencerLane(n.lanes[k], *lane);
+                lanes.add(juce::var(lane));
+            }
+            o->setProperty("lanes", lanes);
+            push(o, "step_sequencer", n.id);
+        }
+    };
+
+    e.canvas_info = [](const ProjectDocument& d, int i) {
+        const auto& s = d.step_sequencers[(size_t) i];
+        return CanvasNodeInfo{
+            s.id + "\n(step sequencer, " + juce::String((int) s.lanes.size())
+              + (s.lanes.size() == 1 ? " lane" : " lanes") + ", ch "
+              + juce::String(s.channel) + ")",
+            0, 1
+        };
+    };
+    e.channels_for = [](const ProjectDocument&, int, bool){ return -1; };
+
+    e.menu_add = [](ProjectDocument& d) {
+        StepSequencerNodeSpec s;
+        s.id = uniqueId(d, "steps");
+        project::SequencerParams kick;
+        kick.rhythm = MH_SEQ_RHYTHM_EUCLIDEAN;
+        kick.pitch  = MH_SEQ_PITCH_FIXED;
+        kick.note   = 48;   // C3
+        s.names.push_back("lane 1");
+        s.lanes.push_back(kick);
+        d.step_sequencers.push_back(std::move(s));
+    };
+    e.dialog_title = [](const ProjectDocument&, int) {
+        return juce::String("Step sequencer (connect to a MIDI plugin)");
+    };
+    e.dialog_emit = [](const ProjectDocument& d, int i, juce::AlertWindow& aw) {
+        aw.addTextEditor("channel", juce::String(d.step_sequencers[(size_t) i].channel),
+                         "MIDI channel (1-16)");
+    };
+    e.dialog_apply = [](ProjectDocument& d, int i, juce::AlertWindow& aw,
+                        const juce::String& new_id,
+                        NodeKindEntry::RenameFn& rename) {
+        auto& s = d.step_sequencers[(size_t) i];
+        if (s.id != new_id) { rename(s.id, new_id); s.id = new_id; }
+        s.channel = std::clamp(read_int(aw, "channel", s.channel), 1, 16);
+        for (auto& p : s.lanes) p.channel = s.channel;
+    };
+
+    e.load_one = [](const ProjectDocument& d, int i,
+                    minihost::PluginGraph& g,
+                    std::unordered_map<std::string, MH_NodeId>& id_to_node,
+                    LoadedProject& lp) {
+        const auto& s = d.step_sequencers[(size_t) i];
+        const auto nid = g.addMidiInput();
+        id_to_node[s.id.toStdString()] = nid;
+        lp.step_sequencer_node_ids.push_back(nid);
     };
     return e;
 }
@@ -2687,6 +2893,7 @@ const std::vector<NodeKindEntry>& nodeRegistry()
         v.push_back(makeTestSignal());
         v.push_back(makeMidiClock());
         v.push_back(makeSequencer());
+        v.push_back(makeStepSequencer());
         v.push_back(makeMidiFilter());
         v.push_back(makeMidiTranspose());
         v.push_back(makeMidiVelocityCurve());

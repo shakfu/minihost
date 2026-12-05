@@ -762,6 +762,13 @@ def vst3_state_join(
     """
     ...
 
+def sequencer_events(
+    lanes: list[dict[str, Any]], sample_rate: float, bpm: float, s0: int, s1: int
+) -> list[tuple[int, int, int, int]]:
+    """Merged note-ons and note-offs of sequencer lanes at absolute samples
+    [s0, s1), as (offset from s0, status, data1, data2)."""
+    ...
+
 def vstpreset_read_class_id_from_bundle(vst3_path: str) -> str:
     """Read the processor class ID (32-char uppercase hex FUID) from a VST3 bundle."""
     ...

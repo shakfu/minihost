@@ -85,7 +85,11 @@ extern "C" {
 //   MH_NODE_SIGNAL). A delay of at least max_block_size samples may close
 //   a cycle, so a graph can hold feedback loops. Added
 //   mh_graph_add_midi_processor_ex / _set_midi_processor_params_ex with
-//   MH_MIDI_OP_CHANNEL_MAP and MH_MIDI_OP_CC_MAP (additive).
+//   MH_MIDI_OP_CHANNEL_MAP and MH_MIDI_OP_CC_MAP (additive). Added
+//   minihost_sequencer.h (mh_sequencer_events, mh_sequencer_lanes_events,
+//   mh_sequencer_step): the
+//   `sequencer` node's note generator, which the desktop app and the
+//   Python renderer each carried a copy of.
 // 2.11.0: added mh_graph_set_node_bypass and mh_graph_get_node_time (per-node
 //   processing time, for load meters). mh_graph_compile now compensates
 //   latency where branches meet: an input that arrives earlier than the

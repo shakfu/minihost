@@ -195,20 +195,145 @@ def test_live_edit_switches_the_melody_without_hung_notes(tmp_path):
     _assert_no_hung_notes(live)
 
 
-def test_unknown_scale_is_rejected(tmp_path):
-    res = _run(f"--render-project={_project(tmp_path, scale='lydian')}", ok=False)
+def _step_project(tmp_path, name="steps", seed=42):
+    # A random melodic lane, a euclidean drum lane and a drawn lane in
+    # polymeter, on channel 3.
+    proj = _project(tmp_path, name=name)
+    doc = json.loads(proj.read_text())
+    doc["nodes"][2] = {
+        "id": "seq",
+        "kind": "step_sequencer",
+        "channel": 3,
+        "lanes": [
+            {**{k: v for k, v in SEQ.items() if k != "channel"}, "seed": seed},
+            {
+                "steps": 16,
+                "rhythm": "euclidean",
+                "hits": 5,
+                "pitch": "fixed",
+                "note": 36,
+                "seed": seed,
+            },
+            {
+                "steps": 6,
+                "rate": 1.0 / 3.0,
+                "rhythm": "steps",
+                "cells": "x..xx.",
+                "pitch": "fixed",
+                "note": 45,
+                "seed": seed,
+            },
+        ],
+    }
+    proj.write_text(json.dumps(doc))
+    return proj
+
+
+def test_step_sequencer_live_matches_the_offline_render(tmp_path):
+    proj = _step_project(tmp_path)
+    rendered = _render(proj)
+    assert len({n for _, _, n, _ in _ons(rendered)} & {36, 45}) == 2
+    assert {s for _, s, _, _ in rendered} == {0x92, 0x82}  # channel 3
+    _run(f"--live-selftest={proj}")
+    live = _log(proj.with_suffix(".midi.txt"))
+    assert [e for e in live if e[0] < 2 * SR] == rendered
+    _assert_no_hung_notes(live)
+
+
+def test_step_sequencer_live_edit_without_hung_notes(tmp_path):
+    # --live-reseed adds 1 to every lane's seed mid-take; the random lane
+    # changes, the euclidean and drawn lanes do not.
+    proj = _step_project(tmp_path)
+    _run(f"--live-selftest={proj}", "--live-reseed")
+    live = _log(proj.with_suffix(".midi.txt"))
+    take = 2 * SR
+    switch = ((take // 2 - 1) // 300) * 300
+    a = _ons(_render(proj))
+    b = _ons(_render(_step_project(tmp_path, name="b", seed=43)))
+    assert a != b
+    ons = _ons([e for e in live if e[0] < take])
+    assert [e for e in ons if e[0] < switch] == [e for e in a if e[0] < switch]
+    assert [e for e in ons if e[0] >= switch] == [e for e in b if switch <= e[0] < take]
+    _assert_no_hung_notes(live)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("scale", "lydian"), ("rhythm", "swing"), ("pitch", "chord")]
+)
+def test_unknown_mode_is_rejected(tmp_path, field, value):
+    res = _run(f"--render-project={_project(tmp_path, **{field: value})}", ok=False)
     assert res.returncode != 0
-    assert "unknown scale" in res.stderr
+    assert f"unknown {field} '{value}'" in res.stderr
+
+
+def test_euclidean_fixed_pitch_render(tmp_path):
+    ev = _render(_project(tmp_path, rhythm="euclidean", hits=3, pitch="fixed", note=38))
+    ons = _ons(ev)
+    # 3 hits over 8 steps (x..x..x.), 2 passes in 2 s.
+    assert [f // STEP for f, _, _, _ in ons] == [
+        b * 8 + k for b in range(2) for k in (0, 3, 6)
+    ]
+    assert {n for _, _, n, _ in ons} == {38}
 
 
 def test_save_round_trip_keeps_settings_and_bpm(tmp_path):
-    proj = _project(tmp_path, mutate=0.25, seed=4000000000)
+    modes = {
+        "rhythm": "euclidean",
+        "hits": 5,
+        "rotate": 2,
+        "pitch": "fixed",
+        "note": 40,
+    }
+    proj = _project(tmp_path, mutate=0.25, seed=4000000000, **modes)
     _run(f"--save-roundtrip={proj}")
     doc = json.loads(proj.with_suffix(".resaved.json").read_text())
     assert doc["bpm"] == 120
     node = next(n for n in doc["nodes"] if n["kind"] == "sequencer")
-    for k, v in {**SEQ, "mutate": 0.25, "seed": 4000000000}.items():
+    for k, v in {**SEQ, "mutate": 0.25, "seed": 4000000000, **modes}.items():
         assert node[k] == v, k
+
+
+def test_step_sequencer_save_round_trip(tmp_path):
+    lanes = [
+        {
+            "name": "kick",
+            "steps": 16,
+            "rhythm": "euclidean",
+            "hits": 4,
+            "pitch": "fixed",
+            "note": 36,
+            "mute": True,
+        },
+        {
+            "name": "bass",
+            "solo": True,
+            "steps": 8,
+            "rhythm": "steps",
+            "cells": "x..x.x..",
+            "cell_velocity": [100, 0, 0, 60],
+            "pitch": "steps",
+            "cell_note": [36, 0, 0, 39, 0, 41],
+        },
+    ]
+    proj = _project(tmp_path)
+    doc = json.loads(proj.read_text())
+    doc["nodes"][2] = {
+        "id": "seq",
+        "kind": "step_sequencer",
+        "channel": 10,
+        "lanes": lanes,
+    }
+    proj.write_text(json.dumps(doc))
+    _run(f"--save-roundtrip={proj}")
+    out = json.loads(proj.with_suffix(".resaved.json").read_text())
+    node = next(n for n in out["nodes"] if n["id"] == "seq")
+    assert node["kind"] == "step_sequencer" and node["channel"] == 10
+    for want, got in zip(lanes, node["lanes"], strict=True):
+        for k, v in want.items():
+            assert got[k] == v, k
+        assert "channel" not in got
+    # Written only when set.
+    assert "solo" not in node["lanes"][0] and "mute" not in node["lanes"][1]
 
 
 def test_sequencer_drives_an_instrument_plugin(tmp_path):

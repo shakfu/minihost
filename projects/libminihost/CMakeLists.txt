@@ -24,6 +24,7 @@ set(_minihost_sources
     minihost_graph.cpp
     minihost_graph_v2.cpp
     minihost_vstpreset.c
+    minihost_sequencer.c
     minihost_clap.cpp
     # Empty outside Apple; kept in the list so the files are never orphaned.
     minihost_pump_mac.cpp

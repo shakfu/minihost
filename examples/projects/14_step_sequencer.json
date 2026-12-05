@@ -1,0 +1,262 @@
+{
+  "minihost_project_version": 1,
+  "sample_rate": 48000,
+  "block_size": 512,
+  "bpm": 112.0,
+  "duration_seconds": 12.0,
+  "nodes": [
+    {
+      "id": "drums",
+      "kind": "step_sequencer",
+      "channel": 10,
+      "lanes": [
+        {
+          "name": "kick",
+          "steps": 16,
+          "rate": 0.25,
+          "gate": 0.3,
+          "rhythm": "euclidean",
+          "hits": 4,
+          "pitch": "fixed",
+          "note": 36,
+          "velocity_min": 100,
+          "velocity_max": 120
+        },
+        {
+          "name": "snare",
+          "steps": 16,
+          "rate": 0.25,
+          "gate": 0.3,
+          "rhythm": "steps",
+          "cells": "....x.......x..x",
+          "cell_velocity": [
+            0,
+            0,
+            0,
+            0,
+            115,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            115,
+            0,
+            0,
+            60
+          ],
+          "pitch": "fixed",
+          "note": 38
+        },
+        {
+          "name": "hat",
+          "steps": 16,
+          "rate": 0.25,
+          "gate": 0.3,
+          "rhythm": "euclidean",
+          "hits": 11,
+          "pitch": "fixed",
+          "note": 42,
+          "velocity_min": 40,
+          "velocity_max": 90,
+          "seed": 5
+        },
+        {
+          "name": "tom",
+          "steps": 12,
+          "rate": 0.3333333333333333,
+          "gate": 0.3,
+          "rhythm": "euclidean",
+          "hits": 3,
+          "rotate": 2,
+          "pitch": "fixed",
+          "note": 45
+        }
+      ]
+    },
+    {
+      "id": "bass",
+      "kind": "step_sequencer",
+      "channel": 1,
+      "lanes": [
+        {
+          "name": "bass",
+          "steps": 16,
+          "rate": 0.25,
+          "gate": 0.6,
+          "rhythm": "steps",
+          "cells": "x..x..x...x.x..x",
+          "pitch": "steps",
+          "cell_note": [
+            36,
+            0,
+            0,
+            36,
+            0,
+            0,
+            39,
+            0,
+            0,
+            0,
+            43,
+            0,
+            41,
+            0,
+            0,
+            34
+          ],
+          "velocity_min": 95,
+          "velocity_max": 110
+        }
+      ]
+    },
+    {
+      "id": "bass_program",
+      "kind": "midi_input",
+      "source": "audio/bass_program.mid"
+    },
+    {
+      "id": "midi",
+      "kind": "midi_merge",
+      "num_inputs": 3
+    },
+    {
+      "id": "gm",
+      "kind": "plugin",
+      "name": "DLSMusicDevice",
+      "descriptor": "PFBMVUdJTiBuYW1lPSJETFNNdXNpY0RldmljZSIgZm9ybWF0PSJBdWRpb1VuaXQiIGZpbGU9IkF1ZGlvVW5pdDpTeW50aHMvYXVtdSxkbHMgLGFwcGwiLz4="
+    },
+    {
+      "id": "left",
+      "kind": "pick_channel",
+      "in_channels": 4,
+      "channel_index": 0
+    },
+    {
+      "id": "right",
+      "kind": "pick_channel",
+      "in_channels": 4,
+      "channel_index": 1
+    },
+    {
+      "id": "stereo",
+      "kind": "merge_channels",
+      "out_channels": 2
+    },
+    {
+      "id": "out",
+      "kind": "output",
+      "channels": 2,
+      "sink": "../../build/out/projects/14_step_sequencer.wav",
+      "bit_depth": 24
+    },
+    {
+      "id": "speakers",
+      "kind": "device_output",
+      "channels": 2
+    }
+  ],
+  "edges": [
+    {
+      "src": "drums",
+      "dst": "midi",
+      "kind": "midi",
+      "dst_port": 0
+    },
+    {
+      "src": "bass",
+      "dst": "midi",
+      "kind": "midi",
+      "dst_port": 1
+    },
+    {
+      "src": "bass_program",
+      "dst": "midi",
+      "kind": "midi",
+      "dst_port": 2
+    },
+    {
+      "src": "midi",
+      "dst": "gm",
+      "kind": "midi"
+    },
+    {
+      "src": "gm",
+      "dst": "left",
+      "dst_port": 0
+    },
+    {
+      "src": "gm",
+      "dst": "right",
+      "dst_port": 0
+    },
+    {
+      "src": "left",
+      "dst": "stereo",
+      "dst_port": 0
+    },
+    {
+      "src": "right",
+      "dst": "stereo",
+      "dst_port": 1
+    },
+    {
+      "src": "stereo",
+      "dst": "out",
+      "dst_port": 0
+    },
+    {
+      "src": "stereo",
+      "dst": "speakers",
+      "dst_port": 0
+    }
+  ],
+  "layout": {
+    "bass_program": {
+      "x": 450,
+      "y": 380
+    },
+    "midi": {
+      "x": 720,
+      "y": 60
+    },
+    "gm": {
+      "x": 720,
+      "y": 170
+    },
+    "left": {
+      "x": 940,
+      "y": 60
+    },
+    "right": {
+      "x": 940,
+      "y": 170
+    },
+    "stereo": {
+      "x": 1160,
+      "y": 60
+    },
+    "out": {
+      "x": 1380,
+      "y": 60
+    },
+    "speakers": {
+      "x": 1380,
+      "y": 170
+    },
+    "drums": {
+      "x": 60,
+      "y": 60,
+      "w": 540,
+      "h": 177
+    },
+    "bass": {
+      "x": 60,
+      "y": 260,
+      "w": 540,
+      "h": 93
+    }
+  }
+}

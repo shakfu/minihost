@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import minihost
-from minihost import _sequencer, audio_io
+from minihost import audio_io
 
 from cli_helpers import find_test_plugin
 from desktop_helpers import DESKTOP_BIN, skip_if_no_desktop
@@ -188,9 +188,85 @@ def _half_sample_doc(synth: str) -> dict:
     return doc
 
 
+def _modes_doc(synth: str) -> dict:
+    # A euclidean, fixed-pitch drum lane.
+    doc = _sequencer_doc(synth)
+    doc["nodes"][0].update(
+        steps=16, rhythm="euclidean", hits=5, rotate=3, pitch="fixed", note=38
+    )
+    return doc
+
+
+def _step_sequencer_doc(synth: str) -> dict:
+    # Drawn, euclidean and random lanes, a polymeter lane and per-cell
+    # velocity and pitch, merged into one source.
+    doc = _sequencer_doc(synth)
+    doc["nodes"][0] = {
+        "id": "seq",
+        "kind": "step_sequencer",
+        "channel": 2,
+        "lanes": [
+            {
+                "name": "kick",
+                "steps": 16,
+                "rate": 0.25,
+                "rhythm": "euclidean",
+                "hits": 5,
+                "pitch": "fixed",
+                "note": 36,
+                "gate": 1.0,
+            },
+            {
+                "name": "hat",
+                "steps": 16,
+                "rate": 0.25,
+                "rhythm": "steps",
+                "cells": "x.x.x.xxx.x.x.xx",
+                "cell_velocity": [127, 0, 40],
+                "pitch": "fixed",
+                "note": 42,
+            },
+            {
+                "name": "tom",
+                "steps": 12,
+                "rate": 1.0 / 3.0,
+                "rhythm": "random",
+                "density": 0.5,
+                "pitch": "fixed",
+                "note": 45,
+                "seed": 9,
+            },
+            {
+                "name": "bass",
+                "steps": 8,
+                "rate": 0.5,
+                "rhythm": "steps",
+                "cells": "x.xx.x.x",
+                "pitch": "steps",
+                "cell_note": [36, 0, 39, 41, 0, 43, 0, 46],
+                "gate": 0.8,
+            },
+        ],
+    }
+    return doc
+
+
+def _mute_solo_doc(synth: str) -> dict:
+    # kick and bass soloed, hat muted and soloed: only kick and bass play.
+    doc = _step_sequencer_doc(synth)
+    lanes = doc["nodes"][0]["lanes"]
+    lanes[0]["solo"] = True
+    lanes[1].update(mute=True, solo=True)
+    lanes[3]["solo"] = True
+    return doc
+
+
 @skip_if_no_desktop
 @requires_synth
-@pytest.mark.parametrize("make", [_sequencer_doc, _half_sample_doc])
+@pytest.mark.parametrize(
+    "make",
+    [_sequencer_doc, _half_sample_doc, _modes_doc, _step_sequencer_doc, _mute_solo_doc],
+)
 def test_sequencer_matches_desktop(tmp_path, make):
     ((py, cpp),) = _render_both(tmp_path, make(SYNTH), ["out.wav"])
     assert np.any(py != 0.0), "the sequencer played no notes"
@@ -198,26 +274,103 @@ def test_sequencer_matches_desktop(tmp_path, make):
     assert np.array_equal(py, cpp)
 
 
-def test_sequencer_events_do_not_depend_on_block_size():
-    p = _sequencer.SequencerParams(rate=1.0 / 3.0, gate=1.0, mutate=0.5, seed=99)
-    _sequencer.clamp_params(p)
-    whole = _sequencer.events(p, SR, 117.0, 0, 5 * SR)
-    for block in (1, 64, 1000):
-        parts = []
-        for s0 in range(0, 5 * SR, block):
-            parts += _sequencer.events(p, SR, 117.0, s0, min(s0 + block, 5 * SR))
-        assert parts == whole
-    assert any(st & 0xF0 == 0x90 for _, st, _, _ in whole)
-    # Time order, with a note-off before a note-on at the same sample.
-    assert [e[0] for e in whole] == sorted(e[0] for e in whole)
+@skip_if_no_desktop
+@requires_synth
+def test_several_midi_sources_into_one_merge_match_desktop(tmp_path):
+    # Two step_sequencers and two MIDI files into one midi_merge. The
+    # desktop once staged all sources of a kind from one shared buffer,
+    # which the graph borrows until render_block, so every source played
+    # the last one's events.
+    doc = _step_sequencer_doc(SYNTH)
+    drums = doc["nodes"][0]
+    bass = {
+        "id": "bass",
+        "kind": "step_sequencer",
+        "channel": 1,
+        "lanes": [drums["lanes"].pop()],
+    }
+    files = []
+    for k, (note, step) in enumerate([(60, 3), (67, 5)]):
+        mf = minihost.MidiFile()
+        tpq = mf.ticks_per_quarter
+        for i in range(8):
+            mf.add_note_on(0, i * step * tpq // 4, 4 + k, note + i, 100)
+            mf.add_note_off(0, (i * step + 1) * tpq // 4, 4 + k, note + i, 0)
+        path = tmp_path / f"m{k}.mid"
+        mf.save(str(path))
+        files.append({"id": f"file{k}", "kind": "midi_input", "source": str(path)})
+    doc["nodes"][1:1] = [
+        bass,
+        *files,
+        {"id": "merge", "kind": "midi_merge", "num_inputs": 4},
+    ]
+    doc["edges"] = [
+        *(
+            {"src": src, "dst": "merge", "kind": "midi", "dst_port": i}
+            for i, src in enumerate(["seq", "bass", "file0", "file1"])
+        ),
+        {"src": "merge", "dst": "synth", "kind": "midi"},
+        {"src": "synth", "dst": "out"},
+    ]
+    ((py, cpp),) = _render_both(tmp_path, doc, ["out.wav"])
+    assert np.any(py != 0.0)
+    assert py.shape == cpp.shape
+    assert np.array_equal(py, cpp)
 
 
-def test_sequencer_rejects_unknown_scale(tmp_path):
-    doc = _sequencer_doc("unused.vst3")
-    doc["nodes"][0]["scale"] = "lydian"
+def _step_bad(lane=None, **node):
+    doc = _step_sequencer_doc("unused.vst3")
+    doc["nodes"][0]["lanes"][1].update(lane or {})
+    doc["nodes"][0].update(node)
+    return doc
+
+
+STEP_REJECTS = [
+    (_step_bad({"channel": 3}), "channel is set on the node"),
+    (_step_bad({"cells": "x.o."}), "cells must be"),
+    (_step_bad({"cells": "x" * 65}), "cells must be"),
+    (_step_bad({"cell_velocity": [128]}), "cell_velocity must be"),
+    (_step_bad({"cell_note": [1.5]}), "cell_note must be"),
+    (_step_bad({"rhythm": "swing"}), "unknown rhythm 'swing'"),
+    (_step_bad({"mute": 1}), "mute must be true or false"),
+    (_step_bad({"solo": "yes"}), "solo must be true or false"),
+    (_step_bad(lanes=[]), "1-16 lanes"),
+    (_step_bad(lanes=[{"note": 36}] * 17), "1-16 lanes"),
+]
+
+
+@pytest.mark.parametrize(("doc", "match"), STEP_REJECTS)
+def test_step_sequencer_rejects(tmp_path, doc, match):
     proj = tmp_path / "p.json"
     proj.write_text(json.dumps(doc))
-    with pytest.raises(minihost.ProjectError, match="unknown scale 'lydian'"):
+    with pytest.raises(minihost.ProjectError, match=match):
+        minihost.load_project(proj)
+
+
+@skip_if_no_desktop
+@pytest.mark.parametrize(("doc", "match"), STEP_REJECTS)
+def test_step_sequencer_rejects_desktop(tmp_path, doc, match):
+    proj = tmp_path / "p.json"
+    proj.write_text(json.dumps(doc))
+    res = subprocess.run(
+        [str(DESKTOP_BIN), f"--render-project={proj}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode != 0
+    assert match in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("scale", "lydian"), ("rhythm", "swing"), ("pitch", "chord")]
+)
+def test_sequencer_rejects_unknown_mode(tmp_path, field, value):
+    doc = _sequencer_doc("unused.vst3")
+    doc["nodes"][0][field] = value
+    proj = tmp_path / "p.json"
+    proj.write_text(json.dumps(doc))
+    with pytest.raises(minihost.ProjectError, match=f"unknown {field} '{value}'"):
         minihost.load_project(proj)
 
 

@@ -13,6 +13,7 @@
 #include <array>
 
 #include "minihost.h"
+#include "minihost_sequencer.h"
 #include "minihost_graph_v2.hpp"
 
 #include <juce_core/juce_core.h>
@@ -286,28 +287,13 @@ struct MidiClockNodeSpec {
     juce::String id;
 };
 
-// Generative step sequencer: a MIDI source that plays a random melody in
-// a scale on the transport's step grid. Every note is a pure function of
-// these settings and the step index (see sequencer.h), so live playback,
-// loops and offline renders produce the same notes. Trivially copyable so
-// LiveEngine can take edits on the audio thread.
-enum class Scale : int {
-    Major = 0, Minor, Dorian, MajorPentatonic, MinorPentatonic, Chromatic
-};
-
-struct SequencerParams {
-    int      steps    = 16;     // pattern length; it repeats unless mutated
-    double   rate     = 0.25;   // step length in beats (0.25 = 1/16)
-    int      root     = 48;     // MIDI note of scale degree 0
-    Scale    scale    = Scale::Minor;
-    int      octaves  = 2;      // pitch range above root
-    double   density  = 0.7;    // probability a step plays
-    double   gate     = 0.5;    // note length as a fraction of a step
-    int      vel_min  = 70;
-    int      vel_max  = 110;
-    double   mutate   = 0.0;    // probability a step differs from its pattern
-    uint32_t seed     = 1;
-    int      channel  = 1;      // 1-16
+// Generative step sequencer: a MIDI source that plays notes on the
+// transport's step grid. Every note is a pure function of these settings
+// and the step index (minihost_sequencer.h), so live playback, loops and
+// offline renders produce the same notes. Trivially copyable so LiveEngine
+// can take edits on the audio thread.
+struct SequencerParams : MH_SequencerParams {
+    SequencerParams() : MH_SequencerParams() { mh_sequencer_params_default(this); }
 };
 
 inline bool operator==(const SequencerParams& a, const SequencerParams& b)
@@ -315,12 +301,27 @@ inline bool operator==(const SequencerParams& a, const SequencerParams& b)
     return a.steps == b.steps && a.rate == b.rate && a.root == b.root
         && a.scale == b.scale && a.octaves == b.octaves && a.density == b.density
         && a.gate == b.gate && a.vel_min == b.vel_min && a.vel_max == b.vel_max
-        && a.mutate == b.mutate && a.seed == b.seed && a.channel == b.channel;
+        && a.mutate == b.mutate && a.seed == b.seed && a.channel == b.channel
+        && a.rhythm == b.rhythm && a.hits == b.hits && a.rotate == b.rotate
+        && a.pitch == b.pitch && a.note == b.note && a.cells == b.cells
+        && std::memcmp(a.cell_velocity, b.cell_velocity, sizeof a.cell_velocity) == 0
+        && std::memcmp(a.cell_note, b.cell_note, sizeof a.cell_note) == 0
+        && a.mute == b.mute && a.solo == b.solo;
 }
 
 struct SequencerNodeSpec {
     juce::String    id;
     SequencerParams params;
+};
+
+// Several sequencer lanes played as one MIDI source (docs/dev/note_patterns.md).
+// Every lane's `channel` equals the node's.
+struct StepSequencerNodeSpec {
+    static constexpr int kMaxLanes = 16;
+    juce::String                 id;
+    int                          channel = 1;
+    std::vector<juce::String>    names;   // one per lane
+    std::vector<SequencerParams> lanes;
 };
 
 // MIDI filter: passes events whose channel is in `channel_mask` (bit
@@ -457,6 +458,7 @@ struct ProjectDocument {
     std::vector<TestSignalNodeSpec>      test_signals;
     std::vector<MidiClockNodeSpec>       midi_clocks;
     std::vector<SequencerNodeSpec>       sequencers;
+    std::vector<StepSequencerNodeSpec>   step_sequencers;
     std::vector<MidiFilterNodeSpec>        midi_filters;
     std::vector<MidiTransposeNodeSpec>     midi_transposes;
     std::vector<MidiVelocityCurveNodeSpec> midi_velocity_curves;
@@ -702,6 +704,8 @@ struct LoadedProject {
 
     // Graph MIDI_INPUT node of each SequencerNodeSpec, in doc order.
     std::vector<MH_NodeId>             sequencer_node_ids;
+    // Graph MIDI_INPUT node of each StepSequencerNodeSpec, in doc order.
+    std::vector<MH_NodeId>             step_sequencer_node_ids;
 
     // Builds the next block's MIDI clock events (Start / Stop /
     // 24-PPQN Clock ticks) per midi_clock node, stages them on the

@@ -1,312 +1,208 @@
-# Note patterns and a note editor
+# Step sequencer
 
-Status: proposal, 2026-12-04. No code yet. Open questions are numbered
-Q1-Q11 and collected at the end.
+Status: implemented 2026-12-04. Open questions Q1-Q6 are at the end.
 
-Goal: a `pattern` node that plays an edited list of notes in a loop, and a
-grid editor for it in the desktop app. The generative `sequencer` node can
-be frozen into a pattern and then edited by hand.
+Goal: a `step_sequencer` node that plays several sequencer lanes as one
+MIDI source and is edited in its node body. A drum kit is one node with
+a lane per drum; a lane can also be a hand-entered bass line. Each lane
+is drawn by hand or generated (random, euclidean), and editing a
+generated lane makes it hand-drawn.
 
-Out of scope: a linear timeline, clips arranged on tracks, automation
-lanes, and recording. A pattern is one node in the graph. It loops and
-does not know about arrangement.
+Decisions (2026-12-04):
+
+- **Composition is built into the app.** The user adds one
+  `step_sequencer`, not N `sequencer` nodes and a `midi_merge` (5 nodes
+  and 5 edges for 4 drums in `build/out/demo/euclid_demo.json`). Chains
+  (`docs/dev/chains.md`) were not used: a chain is assembled by the user
+  and edited by opening it.
+- **The `sequencer` node stays**, as the one-lane generative source. A
+  lane of a `step_sequencer` has the same settings (`MH_SequencerParams`).
+- **Notes are edited in the node body**, not in the properties sidebar.
+- **Hand-drawn hits are a rhythm mode** (`steps`), not a separate data
+  model, so a lane switches between drawn and generated in place.
+- **Per-cell velocity and pitch** are stored from the start, so
+  `MH_SequencerParams` is defined once before C ABI 2.12.0 is released.
+- **Steps, rate and gate are per lane** (polymeter: 12 triplet steps
+  against 16 sixteenths). **Channel is per node**: one node feeds one
+  instrument.
+
+Out of scope: chords that change per step (several fixed-pitch lanes
+give a fixed voicing), a piano roll, a timeline, recording.
 
 ## Current state
 
-- `sequencer` generates notes from a seed: scale, density, octave range,
-  `mutate`. It exists twice and the two must match bit for bit:
-  - C++: `projects/minihost_desktop/src/sequencer.h` (`sequencerEvents`).
-  - Python: `src/minihost/_sequencer.py` (`events`), a port.
-- `tests/test_desktop_sequencer.py` checks the desktop against expected
-  notes. It does not compare the two implementations directly.
-- The C graph has no sequencer node and no tempo. A sequencer compiles to
-  an `MH_NODE_MIDI_INPUT`. Three callers compute its events per block and
-  push them with `mh_graph_set_midi_input_events`:
-  - `LiveEngine` (`live.cpp`), per audio chunk, with the chunk's tempo.
-  - The desktop offline renderer (`project.cpp`).
-  - `project.py`, the Python offline renderer.
-- `midi_input` with a `source` file plays a `.mid` in both renderers.
-- `docs/dev/new_nodes.md` set the rule for offline-capable kinds: one
-  implementation in C, so desktop and Python match by construction. The
-  sequencer predates that rule.
-- `docs/dev/desktop_app_todo.md` lists "clip editing" as a non-goal. This
-  proposal needs that line changed (step 0 below).
+- `sequencer` (one lane) generates notes from a seed. Its generator is
+  in libminihost (`minihost_sequencer.h`, C ABI 2.12.0, unreleased); the
+  desktop app and `project.py` call it. Rhythm modes: `random`,
+  `euclidean`, `steps`. Pitch modes: `scale`, `fixed`, `steps`.
+- The C graph has no tempo. A MIDI source compiles to an
+  `MH_NODE_MIDI_INPUT`; `LiveEngine`, the desktop offline renderer and
+  `project.py` compute its events per block and push them with
+  `mh_graph_set_midi_input_events`.
+- Live edits reach the audio thread through `RtParamQueue`, which copies
+  fixed-size values (`LiveEngine::updateSequencer`).
+- Visual nodes (`NodeKindEntry::visual_size`) draw in their body and are
+  resizable. `step_sequencer` is the only kind whose body takes clicks.
 
-## Step 1: one implementation of note generation
+## Lane modes
 
-Both `sequencer` and `pattern` generate MIDI from (parameters, sample
-rate, tempo, sample range). Implement each once in `libminihost`.
+Added to `MH_SequencerParams`, so the single `sequencer` gets them too:
 
-Two options:
-
-| | A: pure functions | B: graph nodes |
+| Field | Values | Meaning |
 |-|-|-|
-| Shape | `mh_sequencer_events`, `mh_pattern_events` | `MH_NODE_SEQUENCER`, `MH_NODE_PATTERN` |
-| Tempo | Caller passes it, as today | Graph needs tempo and position per block |
-| ABI | Two functions, minor bump | `mh_graph_render_block` gains transport, or a new setter |
-| Callers | Unchanged scheduling; swap the event source | Stop pushing events |
-| Live edits | Existing `SequencerUpdate` path keeps working | Needs a graph-side update path |
+| `rhythm` | `random`, `euclidean`, `steps` | `steps`: step i plays if cell i is on |
+| `pitch` | `scale`, `fixed`, `steps` | `steps`: step i plays its cell's note |
+| `cells` | up to 64 on/off | used by `steps` rhythm |
+| `cell_velocity` | up to 64 values, 0-127 | a nonzero value replaces the generated velocity |
+| `cell_note` | up to 64 values, 0-127 | used by `steps` pitch |
+| `mute`, `solo` | true, false | if any lane is soloed, only soloed lanes play; mute wins over solo |
 
-Recommended: A. It removes the duplication without touching the graph's
-render contract. The three callers already own tempo and position; B
-moves that state into the graph for no other gain. Revisit B if a second
-tempo-aware graph node appears (the metronome is live-only today).
+- In `steps` rhythm, `mutate` varies only what is generated (velocity
+  where the cell's is 0, pitch unless `steps` pitch), as in `euclidean`.
+- Every note lasts at least one sample. Before, a note shorter than half
+  a sample (gate 0.01 at a step under 50 samples) had its note-off at its
+  note-on's sample. The guarantee lets merged lanes sort by (sample,
+  note-off first) without cutting such a note.
 
-Sketch:
+Project format, a lane as a `sequencer` node holds it:
 
-```c
-// Events at absolute samples [s0, s1), in time order. sample_offset is
-// relative to s0. Returns the event count; if it exceeds capacity, only
-// `capacity` events are written and the caller retries with more room.
-// No allocation: safe on the audio thread.
-int mh_sequencer_events(const MH_SequencerParams* p, double sample_rate,
-                        double bpm, int64_t s0, int64_t s1,
-                        MH_MidiEvent* out, int capacity);
-
-typedef struct MH_PatternNote {
-    double beat;            // start, in beats from the loop start
-    double length;          // in beats, > 0
-    unsigned char note;     // 0-127
-    unsigned char velocity; // 1-127
-} MH_PatternNote;
-
-int mh_pattern_events(const MH_PatternNote* notes, int num_notes,
-                      double loop_beats, int channel, double sample_rate,
-                      double bpm, int64_t s0, int64_t s1,
-                      MH_MidiEvent* out, int capacity);
+```json
+{"rhythm": "steps", "cells": "x...x...x...x...",
+ "cell_velocity": [120, 0, 0, 0, 90], "pitch": "fixed", "note": 36}
 ```
 
-Migration of `sequencer`:
+`cells` is a string of `x` and `.`, one per step; `cell_velocity` and
+`cell_note` are arrays, missing entries 0. Longer than `steps` is
+ignored, as cells past `steps` do not play.
 
-1. Port `sequencerEvents` to C. Keep `_sequencer.py` under `tests/` as a
-   reference implementation.
-2. Test the C function against it over many seeds, parameter sets and
-   block splits. Existing projects must render the same notes, sample for
-   sample.
-3. Switch `LiveEngine`, `project.cpp` and `project.py` to the C function.
-   Delete `sequencer.h`'s generator and `src/minihost/_sequencer.py`.
-
-## Step 2: the pattern node
-
-### Project format
+## The `step_sequencer` node
 
 ```json
 {
-  "id": "pat",
-  "kind": "pattern",
-  "loop_beats": 4.0,
-  "channel": 1,
-  "notes": [
-    {"beat": 0.0, "length": 0.5, "note": 60, "velocity": 100},
-    {"beat": 1.0, "length": 0.5, "note": 63, "velocity": 90}
+  "id": "drums",
+  "kind": "step_sequencer",
+  "channel": 10,
+  "lanes": [
+    {"name": "kick", "steps": 16, "rate": 0.25, "rhythm": "euclidean",
+     "hits": 4, "pitch": "fixed", "note": 36},
+    {"name": "hat", "steps": 16, "rate": 0.25, "rhythm": "steps",
+     "cells": "..x...x...x...x.", "pitch": "fixed", "note": 42}
   ]
 }
 ```
 
-Q1 asks whether `notes` should be objects, as above, or compact arrays
-`[beat, length, note, velocity]`.
+- A lane takes the `sequencer` fields, except `channel`, plus `name`.
+- At most 16 lanes (Q1). Each lane's `channel` is the node's.
+- It compiles to one `MH_NODE_MIDI_INPUT`.
 
-### Semantics
+C API, alongside `mh_sequencer_events`:
 
-- **Timing.** A note at `beat` b in loop k starts at sample
-  `llround((k * loop_beats + b) * 60 * sample_rate / bpm)`, the rounding
-  the sequencer uses. Beats are stored exactly; any grid snap is the
-  editor's job.
-- **Loop end.** A note that extends past `loop_beats` (Q2): cut at the
-  loop end, or wrap into the next loop.
-- **Order at one sample.** Note-off before note-on. A repeated pitch then
-  retriggers instead of being cut by its own earlier note-off.
-- **Overlapping notes of one pitch.** Q3: allow, or reject at load.
-- **Tempo changes.** As the sequencer: positions follow the current
-  tempo, so a change moves the grid. `LiveEngine` already sends note-offs
-  for sounding notes when the grid moves; the pattern reuses that path.
-- **Channel.** One per node, 1-16. Q4 asks about per-note channels.
-
-### Validation
-
-Project files are input from outside, so both loaders reject them
-rather than clamping: a pattern that silently loses notes is wrong
-output.
-
-- `loop_beats` finite, in (0, 1024].
-- At most 4096 notes (Q5).
-- Each note: `beat` in [0, `loop_beats`), `length` finite and > 0,
-  `note` 0-127, `velocity` 1-127.
-- Loaders sort by `beat` before calling `mh_pattern_events`, which
-  requires sorted input.
-
-### Live edits
-
-An edit replaces the node's note list between audio chunks, as
-`LiveEngine::updateSequencer` does for the sequencer. Notes sounding at
-the swap get note-offs, so none hang. The test pattern is
-`test_live_edit_switches_the_melody_without_hung_notes`.
-
-## Step 3: freeze a sequencer into a pattern
-
-One loop of a sequencer is `steps * rate` beats. Freezing writes those
-notes into a new `pattern` node and reconnects the sequencer's MIDI edges
-to it.
-
-Q6: with `mutate > 0` the output does not repeat. Either freeze one
-loop, freeze N loops into one long pattern, or refuse.
-
-## Sequencer modes
-
-One `sequencer` node kind, with two independent modes. A separate kind
-per rhythm or pitch rule would repeat the generator, the dialog, the
-preview and the parity tests; a mode shares the step grid, gate,
-velocity, seed, `mutate` and the live-edit path.
-
-| Field | Values | Default |
-|-|-|-|
-| `rhythm` | `random`, `euclidean` | `random` |
-| `hits` | 0 to `steps` (euclidean only) | 4 |
-| `rotate` | any integer, taken modulo `steps` (euclidean only) | 0 |
-| `pitch` | `scale`, `fixed` | `scale` |
-| `note` | 0-127 (fixed only) | 36 |
-
-The defaults reproduce today's sequencer, so existing projects render the
-same notes. The migration test in step 1 covers this. New fields are
-clamped, as the existing sequencer fields are.
-
-- **`random` rhythm** is today's rule: a step plays with probability
-  `density`.
-- **`euclidean` rhythm** spreads `hits` over `steps` as evenly as
-  possible. Step i plays if `((i mod steps + rotate) * hits) mod steps <
-  hits`. Over every `steps` from 1 to 32, this gives the Bjorklund
-  pattern or a rotation of it (checked 2026-12-04), so `rotate` reaches
-  the canonical form. Example: 3 hits over 8 steps is `x..x..x.`.
-  `density` is ignored (Q10).
-- **`scale` pitch** is today's rule: a scale degree from `root`,
-  `scale` and `octaves`.
-- **`fixed` pitch** plays `note` on every hit. `root`, `scale` and
-  `octaves` are ignored. Velocity stays random within its range.
-- **`mutate`** today re-hashes on/off, pitch and velocity together. In
-  `euclidean` rhythm it changes only pitch and velocity, so the rhythm
-  stays euclidean (Q11).
-
-A drum machine is several `fixed` + `euclidean` sequencers on channel 10,
-merged with `midi_merge` into one drum plugin:
-
-```json
-{"id": "kick", "kind": "sequencer", "steps": 16, "rate": 0.25,
- "rhythm": "euclidean", "hits": 4, "pitch": "fixed", "note": 36,
- "channel": 10}
+```c
+// All lanes' events at absolute samples [s0, s1), merged in time order,
+// note-offs first at one sample. Same capacity rule as
+// mh_sequencer_events. No allocation.
+int mh_sequencer_lanes_events(const MH_SequencerParams* lanes, int num_lanes,
+                              double sample_rate, double bpm,
+                              int64_t s0, int64_t s1,
+                              MH_MidiEvent* out, int capacity);
 ```
 
-Add the modes with step 1, so `MH_SequencerParams` is defined once
-with all its fields rather than changed in a later ABI version.
+## Editing in the node body
 
-Not included: an arpeggiator, which transforms incoming notes and
-belongs with the MIDI transforms; and chords per step, which would be a
-third mode if wanted.
+`step_sequencer` is a visual node: one row per lane, a label column, then
+one cell per step, drawn from `mh_sequencer_step`.
 
-## Sequencer UI
+| Action | Effect |
+|-|-|
+| Click a cell | Toggle it; on is velocity 100. A generated lane first becomes `steps` with the cells it showed. The grid takes the keyboard |
+| Drag across cells | Paint, or erase if the first cell was on |
+| Shift+drag up/down on an on cell | Its note, a semitone per 4 pixels. The lane first becomes `steps` pitch with the notes it played |
+| Shift+drag left/right on an on cell | Its velocity, one per pixel |
+| Type A-G, or 0-9, after clicking a cell | Its pitch in the note's octave, or its octave. Turns the step on |
+| Right-click a lane | Euclidean..., Random..., Re-roll Seed, Clear, Steps and Rate..., Fixed Note..., Scale Pitch..., Rename..., Add Lane, Delete Lane |
+| Click "+" under the lanes | Add a lane at C3, copying the last lane's steps and rate |
+| Return on a step, or right-click it, Edit Step... | An editor under the step: note (`Eb2` or `39`, C2 = 36) and velocity (1-127). Tab moves, Return applies both as one undo step and turns the step on, Escape cancels. Invalid input marks the field and stays open |
+| Click M or S in a lane label | Mute or solo the lane |
+| Drag the header or a lane label | Move the node, as today |
 
-Today a `sequencer` node has a settings dialog (12 fields, set in
-`makeSequencer` in `node_registry.cpp`) and a one-line label. Its notes
-are not visible: choosing a seed is trial and error by ear. The dialog
-shows the mode fields that apply: `hits` and `rotate` for `euclidean`,
-`note` for `fixed`. `TODO.md`
-("Desktop: visual nodes, follow-ups") asks whether it becomes a visual
-node. This section answers yes.
+- An on cell shows its note name (C2 = 36), or the pitch class when the
+  cell is too narrow, and its velocity as a bar along its bottom.
+- Cells are square, 28 pixels at scale 1 with 11-pixel text. Resizing
+  scales the grid as one (cells, label column, toggles, fonts): the
+  node's height follows its width and lane count, and a resize drag
+  takes whichever of width or height moved more. Adding a lane adds a
+  row. A lane with fewer steps than the longest ends early, so a step
+  is the same size in every lane.
+- While a Shift+drag runs, the value shows above the cell.
+- Shift+drag picks note or velocity by its first 3 pixels and keeps it.
+- Earlier layouts, removed (2026-12-05): bar height as velocity with
+  note numbers at 8 pixels (illegible); a shared velocity strip under
+  the lanes (read as one velocity per column); bar height as pitch
+  (1-2 pixels a semitone in a 26-pixel cell).
+- Shift on an off cell, and Cmd, keep their canvas meaning (extend the
+  selection).
+- Euclidean... and Steps and rate... open a small popup at the lane.
+- Undo: one step per click, drag or menu action.
+- Keyboard: Return on the selected node, or a click on a cell, enters its
+  grid; arrows move a cell cursor, Return opens the step editor, Space
+  toggles, Delete clears,
+  Shift+Up/Down change the note by a semitone and Shift+Left/Right the
+  velocity by 8, A-G and 0-9 set the note, N opens the step editor, M mutes and S
+  solos the lane, L opens the lane menu, Escape leaves. Arrows nudge the
+  node only outside the grid. A screen reader reads the node's
+  description as "hat, step 3, on, velocity 110, note F#2".
+- Generated lanes are marked in the label: `E4` (euclidean, 4 hits) or
+  `~` (random). A lighter column marks each beat.
+- Playhead: while playing, each lane outlines its current step.
+- The properties sidebar shows only `id` and `channel`.
 
-1. **Step preview.** Make `sequencer` a visual node (`visual_size` in its
-   registry entry). Its body draws one column per step: empty when the
-   step is off, a bar at the note's height when on, shaded by velocity.
-   Notes depend only on the parameters and seed, so the preview is exact
-   and is computed on the message thread, not the audio thread. While
-   live, a playhead marks the current step. With `mutate > 0` the notes
-   vary per loop; the preview draws the base pattern and Q9 asks how to
-   show the variation.
-2. **Faster controls.** A "new seed" action on the node, and sliders for
-   `density` and `mutate`. These are the values tuned by ear; the dialog
-   keeps the rest.
-3. **Freeze to pattern** (step 3). Hand edits happen in the pattern
-   editor; the sequencer gets no note editing of its own.
+## Live edits
 
-The step preview and the pattern editor both draw notes on a pitch-time
-grid. Build the preview first and share its drawing code with the editor.
-
-## Step 4: `.mid` import and export
-
-- Import reads a `.mid` into a pattern. `mh_midi_file_load` already
-  decodes to `MH_MidiEvent`s; pairing note-ons with note-offs and
-  converting to beats is new.
-- Export needs a writer in C or in the desktop app. Python's `MidiFile`
-  can already save.
-- Q7: one track per pattern, or merge tracks on import.
-
-## Step 5: the editor
-
-- A desktop window or canvas panel, opened from a `pattern` node.
-- Grid: pitch on one axis, beats on the other, with snap (1/4 to 1/64 beat).
-- Operations: add, delete, move, resize notes; set velocity; select
-  several; change `loop_beats`.
-- Undo: each edit is one snapshot in the existing whole-document undo.
-- Live: an edit applies through the live-edit path above while playing.
-- Accessibility: every operation reachable from the keyboard, and notes
-  readable as a list for screen readers. Q8 asks how far this goes in
-  the first version.
-
-Q8 also covers piano roll vs step grid: a piano roll places notes at any
-length; a step grid is one note per step, like the sequencer. The
-format above supports both; the first editor should pick one.
-
-## Testing
-
-- C functions: event times and order against hand-computed cases; block
-  splits give the same events as one call; loop wrap; tempo change.
-- Sequencer migration: C output equals the old reference over a seed
-  sweep, as in step 1.
-- Pattern parity: the desktop offline render and `project.py` produce the
-  same MIDI log for one project, as `test_desktop_render_parity.py` does
-  for audio.
-- Validation: each rule rejects with a message naming the node and field.
-- Live: an edit while playing leaves no hung notes.
-- Editor: driven through `--canvas-script`, as the existing canvas tests
-  are.
+Done 2026-12-04. `LiveEngine::updateStepSequencer` pushes all lanes of
+a node through `RtParamQueue` as one value: a fixed array of 16 lanes and
+a count, so adding or removing a lane is also one update. A `sequencer`
+is the same structure with one lane. An edit releases every note the node
+is sounding, not only the changed lane's; tracking voices per lane was
+not worth the state. Lane, name and channel edits do not restart Live
+(`liveTopologyFingerprint` ignores them).
 
 ## Order of work
 
-0. Change the clip-editing non-goal in `docs/dev/desktop_app_todo.md` to
-   allow loop-based note patterns while still excluding a timeline.
-1. Move sequencer generation into `libminihost` (step 1), with the
-   rhythm and pitch modes.
-2. Sequencer step preview and controls (Sequencer UI, items 1-2). This
-   needs only step 1, since the preview calls the same generator.
-3. Add `mh_pattern_events` and the `pattern` node in both loaders, with
-   no editor.
-4. Add freeze.
-5. Build the editor, reusing the preview's grid drawing.
-6. Add `.mid` import and export.
+1. C: `steps` modes, per-cell fields, the one-sample minimum,
+   `mh_sequencer_lanes_events`. Both loaders read `step_sequencer`;
+   offline parity test (desktop vs `project.py`).
+2. Done: live playback and lane edits.
+3. Done: node body: rows, playhead, click and paint, velocity drag, lane
+   menu, undo, keyboard. Tested through `--canvas-script`
+   (`tests/test_desktop_step_grid.py`; ops `grid` and `lane_menu`).
+4. Done: note and velocity per cell (Shift+drag, typed notes, Shift+arrows).
+5. Done: `examples/projects/14_step_sequencer.json` replaces the
+   five-sequencer demo: two nodes (drums on channel 10, bass on 1) into
+   DLSMusicDevice. Its desktop and Python renders are identical.
 
-Items 1 and 3 change the C ABI (minor bump each). Item 3 adds a project
-node kind; `minihost_project_version` stays 1, since older readers
-already reject unknown kinds. Item 1 adds sequencer fields; an older
-reader ignores them and plays the `random` + `scale` defaults; see the
-note under Open questions.
+## Testing
+
+- Lanes: merged output equals each lane's `mh_sequencer_events` merged
+  by (sample, note-off first); block splits; polymeter lanes.
+- `steps` modes: cells, cell velocity and cell note play as stored;
+  cells past `steps` ignored; `mutate` leaves drawn cells alone.
+- Old projects: `tests/_sequencer_ref.py` parity still holds.
+- Parity: desktop and `project.py` render one `step_sequencer` project
+  identically.
+- Validation: unknown modes, more than 16 lanes, a lane `channel`, and
+  bad `cells` characters are rejected.
+- Live: lane edits leave no hung notes. Canvas: editing through
+  `--canvas-script`.
 
 ## Open questions
 
-1. `notes` as objects or as compact arrays?
-2. A note past the loop end: cut, or wrap?
-3. Overlapping notes of one pitch: allow, or reject?
-4. Per-note MIDI channel, or one per node?
-5. Note limit: is 4096 enough?
-6. Freezing a mutating sequencer: one loop, N loops, or refuse?
-7. `.mid` import: one track, or merge tracks?
-8. First editor: piano roll or step grid, and how much keyboard and
-   screen-reader support in the first version?
-9. Sequencer preview with `mutate > 0`: draw only the base pattern, or
-   also mark the steps that may vary?
-10. `euclidean` rhythm: ignore `density`, or use it to drop hits at
-    random?
-11. `mutate` in `euclidean` rhythm: pitch and velocity only, or the
-    rhythm too?
-
-An older reader ignoring the new sequencer fields would play a euclidean
-drum lane as a random melody. Either bump `minihost_project_version`, or
-make older readers reject unknown sequencer fields. Today both loaders
-read only the fields they know.
+1. Is 16 lanes per node enough?
+2. Done 2026-12-04: per-lane `mute` and `solo`, saved in the project and
+   applied in `mh_sequencer_lanes_events`, so all three renderers share
+   the rule. Filtering lanes in each caller was the alternative.
+3. Swing (per node or per lane)?
+4. Should a lane's pitch also be transposable from the node, so a bass
+   lane follows a key change?
+5. `.mid` export of one loop of all lanes?
+6. Done 2026-12-05: a `sequencer` node's menu has Convert to Step
+   Sequencer. The node keeps its id, so cables and place carry over.

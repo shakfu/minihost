@@ -147,6 +147,7 @@ if(MINIHOST_INSTALL)
         projects/libminihost/minihost_chain.h
         projects/libminihost/minihost_graph.h
         projects/libminihost/minihost_vstpreset.h
+        projects/libminihost/minihost_sequencer.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/minihost)
 endif()
 

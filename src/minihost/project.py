@@ -78,8 +78,12 @@ Schema notes:
     - `sequencer`: a MIDI source that plays notes in a scale on the step
       grid of the top-level `bpm` (default 120). Fields as written by the
       desktop app (`steps`, `rate`, `root`, `scale`, `octaves`, `density`,
-      `gate`, `velocity_min`, `velocity_max`, `mutate`, `seed`, `channel`);
-      notes match the desktop's renders sample for sample.
+      `gate`, `velocity_min`, `velocity_max`, `mutate`, `seed`, `channel`,
+      `rhythm`, `hits`, `rotate`, `pitch`, `note`, `cells`, `cell_velocity`,
+      `cell_note`); notes match the desktop's renders sample for sample.
+    - `step_sequencer` (`channel`, `lanes`): 1-16 sequencer lanes, each
+      with the `sequencer` fields except `channel`, plus `name`, `mute`
+      and `solo`, played as one MIDI source. See docs/dev/note_patterns.md.
     - `device_output` takes optional `protect` (default true): in Live, a
       chunk with a NaN or infinite sample is muted and the device sum is
       clipped to +-1. It has no effect offline.
@@ -261,8 +265,10 @@ class _SignalNode:
 
 @dataclass
 class _SequencerNode:
+    """A `sequencer` (one lane) or a `step_sequencer` (several)."""
+
     id: str
-    params: _sequencer.SequencerParams
+    lanes: list[_sequencer.SequencerParams]
     node_id: int = -1
 
 
@@ -616,7 +622,11 @@ def load_project(project_path: str | Path) -> LoadedProject:
             signals.append(sig)
             node_by_id[nid] = (kind, sig)
         elif kind == "sequencer":
-            seq = _SequencerNode(id=nid, params=_parse_sequencer(nid, raw))
+            seq = _SequencerNode(id=nid, lanes=[_parse_sequencer(nid, raw)])
+            sequencers.append(seq)
+            node_by_id[nid] = ("sequencer", seq)
+        elif kind == "step_sequencer":
+            seq = _SequencerNode(id=nid, lanes=_parse_step_sequencer(nid, raw))
             sequencers.append(seq)
             node_by_id[nid] = ("sequencer", seq)
         else:
@@ -1020,11 +1030,11 @@ def _render_loaded(p: LoadedProject, *, progress_callback=None) -> None:
         # Sequencers: notes still sounding when the render ends are not
         # released, as in the desktop renderer.
         for seq in p.sequencers:
-            notes = _sequencer.events(
-                seq.params, float(p.sample_rate), p.bpm, frame, block_end
-            )
             p.graph.set_midi_input_events(
-                seq.node_id, [(at - frame, st, d1, d2) for at, st, d1, d2 in notes]
+                seq.node_id,
+                _sequencer.lanes_events(
+                    seq.lanes, float(p.sample_rate), p.bpm, frame, block_end
+                ),
             )
         # Automation changes inside this block.
         for node_id, node_lanes in p.automation.items():
@@ -1131,7 +1141,7 @@ def _optional_number(d: dict, key: str, default: float) -> float:
 
 
 def _parse_sequencer(nid: str, raw: dict) -> _sequencer.SequencerParams:
-    """Read a sequencer node's settings and clamp them, as the desktop does."""
+    """Read a sequencer node's settings. libminihost clamps them."""
     p = _sequencer.SequencerParams()
     p.steps = _optional_field(raw, "steps", int, p.steps)
     p.rate = float(_optional_number(raw, "rate", p.rate))
@@ -1144,14 +1154,67 @@ def _parse_sequencer(nid: str, raw: dict) -> _sequencer.SequencerParams:
     p.mutate = float(_optional_number(raw, "mutate", p.mutate))
     p.seed = _sequencer.seed_from_json(_optional_number(raw, "seed", p.seed))
     p.channel = _optional_field(raw, "channel", int, p.channel)
-    p.scale = _optional_field(raw, "scale", str, p.scale)
-    if p.scale not in _sequencer.SCALES:
-        raise ProjectError(
-            f"sequencer {nid!r}: unknown scale {p.scale!r} "
-            f"(one of {', '.join(_sequencer.SCALES)})"
-        )
-    _sequencer.clamp_params(p)
+    p.hits = _optional_field(raw, "hits", int, p.hits)
+    p.rotate = _optional_field(raw, "rotate", int, p.rotate)
+    p.note = _optional_field(raw, "note", int, p.note)
+    for key, names in (
+        ("scale", _sequencer.SCALES),
+        ("rhythm", _sequencer.RHYTHMS),
+        ("pitch", _sequencer.PITCHES),
+    ):
+        value = _optional_field(raw, key, str, getattr(p, key))
+        if value not in names:
+            raise ProjectError(
+                f"sequencer {nid!r}: unknown {key} {value!r} "
+                f"(one of {', '.join(names)})"
+            )
+        setattr(p, key, value)
+    if "cells" in raw:
+        try:
+            p.cells = _sequencer.cells_from_json(_require_field(raw, "cells", str))
+        except ValueError as exc:
+            raise ProjectError(f"sequencer {nid!r}: {exc}") from exc
+    for key in ("cell_velocity", "cell_note"):
+        values = _optional_field(raw, key, list, [])
+        if len(values) > _sequencer.MAX_STEPS or not all(
+            type(v) is int and 0 <= v <= 127 for v in values
+        ):
+            raise ProjectError(
+                f"sequencer {nid!r}: {key} must be up to "
+                f"{_sequencer.MAX_STEPS} integers in 0-127"
+            )
+        setattr(p, key, values)
+    for key in ("mute", "solo"):
+        value = raw.get(key, False)
+        if type(value) is not bool:
+            raise ProjectError(f"sequencer {nid!r}: {key} must be true or false")
+        setattr(p, key, value)
     return p
+
+
+MAX_LANES = 16
+
+
+def _parse_step_sequencer(nid: str, raw: dict) -> list[_sequencer.SequencerParams]:
+    """Read a step_sequencer's lanes; each takes the node's channel."""
+    channel = _optional_field(raw, "channel", int, 1)
+    lanes = _require_field(raw, "lanes", list)
+    if not 1 <= len(lanes) <= MAX_LANES:
+        raise ProjectError(f"step_sequencer {nid!r}: needs 1-{MAX_LANES} lanes")
+    out = []
+    for k, lane in enumerate(lanes):
+        where = f"{nid} lane {k}"
+        if not isinstance(lane, dict):
+            raise ProjectError(f"step_sequencer {where!r}: a lane is an object")
+        if "channel" in lane:
+            raise ProjectError(
+                f"step_sequencer {where!r}: channel is set on the node, not a lane"
+            )
+        _optional_field(lane, "name", str, "")
+        p = _parse_sequencer(where, lane)
+        p.channel = channel
+        out.append(p)
+    return out
 
 
 def _require_int_at_least(d: dict, key: str, minimum: int) -> int:

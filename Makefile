@@ -228,6 +228,7 @@ format:
 # Run typecheck
 typecheck:
 	@uv run mypy src/
+	@uvx ty check src/
 
 # Full non-mutating quality gate; mirrors the CI `qa` job.
 qa: test lint format-check typecheck
@@ -316,7 +317,7 @@ help:
 	@echo "  lint-fix     - Run ruff linter with auto-fix (mutates)"
 	@echo "  format-check - Check formatting (no writes)"
 	@echo "  format       - Apply code formatting (mutates)"
-	@echo "  typecheck    - Run mypy type checker"
+	@echo "  typecheck    - Run mypy and ty type checkers"
 	@echo "  qa           - Non-mutating gate: test, lint, format-check, typecheck"
 	@echo "  tsan         - ThreadSanitizer lock-free stress test"
 	@echo "  native-tests - UBSan unit tests for C layers with no Python binding"

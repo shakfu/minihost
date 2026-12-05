@@ -47,6 +47,7 @@ namespace minihost_desktop {
 
 struct NodeKindEntry;
 class QuickAddPopup;
+class StepEditor;
 
 class CanvasComponent : public juce::Component,
                         public juce::FileDragAndDropTarget,
@@ -282,7 +283,7 @@ public:
     //   {"op":"meter","id":id,"peaks":[gain,...],"t":seconds}  feeds a meter
     //   {"op":"meter_state","id":id}  result "level_db", "hold_db", "clip"
     //   {"op":"view"}  result "zoom", "offset": component = canvas * zoom + offset
-    //   {"op":"drag","from":[x,y],"to":[x,y]}  left-button drag, canvas points
+    //   {"op":"drag","from":[x,y],"to":[x,y]}  left-button drag, canvas points; "shift":true holds Shift
     //   {"op":"scope","id":id,"bins":[[lo,hi,...],...]}  feeds a scope as Live
     //     does; each bin holds lo, hi per channel, oldest bin first
     //   {"op":"click","id":id}  a click on the node (clears a clip light);
@@ -402,7 +403,8 @@ private:
     // What did the user grab on mouseDown? Tracks the in-progress
     // gesture so mouseDrag/mouseUp know how to interpret subsequent
     // events.
-    enum class DragKind { None, MovingNodes, ConnectingFromPort, Lasso, Panning, Resizing };
+    enum class DragKind { None, MovingNodes, ConnectingFromPort, Lasso, Panning, Resizing,
+                          GridEdit };
 
     void rebuildLayout();
     void autoPositionNodes();
@@ -627,6 +629,90 @@ private:
     // Stores a node's canvas position, keeping any size already saved.
     void storePosition(const juce::String& id, juce::Point<float> p);
 
+    // step_sequencer nodes: lanes edited in the node body (docs/dev/note_patterns.md).
+    // Geometry is in canvas coordinates. A row per lane, then a "+ lane" row.
+    struct GridHit { int lane = -1; int step = -1; bool label = false; bool add = false;
+                     bool mute = false; bool solo = false; };
+    project::StepSequencerNodeSpec* stepSpec(const juce::String& id) const;
+    juce::Rectangle<float> gridArea(const NodeLayout& n) const;
+    juce::Rectangle<float> gridRow(const NodeLayout& n, int row) const;
+    // The grid scales as one: square cells, label, toggles and fonts by
+    // gridScale. The node's height follows its width and lane count.
+    float gridScale(const NodeLayout& n) const;
+    float gridHeightFor(const NodeLayout& n, float width) const;
+    float gridWidthForHeight(const NodeLayout& n, float height) const;
+    float gridNaturalWidth(const NodeLayout& n) const;   // the node at scale 1
+    juce::Rectangle<float> gridLabel(const NodeLayout& n, int lane) const;
+    juce::Rectangle<float> gridCell(const NodeLayout& n, int lane, int step) const;
+    // The M and S toggles at the right of a lane's label.
+    juce::Rectangle<float> gridToggle(const NodeLayout& n, int lane, bool solo) const;
+    void toggleLaneFlag(const juce::String& id, int lane, bool solo);
+    // Muted, or another lane is soloed and this one is not.
+    bool laneSilenced(const project::StepSequencerNodeSpec& s, int lane) const;
+    GridHit hitTestGrid(const NodeLayout& n, juce::Point<float> p) const;
+    // The step a lane's cell j shows: the current pass while playing, else the first.
+    long long gridPassStart(const project::SequencerParams& lane) const;
+    void paintStepGrid(juce::Graphics& g, const NodeLayout& n) const;
+    // Mouse: a click toggles a cell and a drag paints. Shift+drag on an on
+    // cell sets its note (up/down) or velocity (left/right). Returns false
+    // when `p` is not on a cell or row the grid handles (the header and
+    // labels move the node; Shift elsewhere extends the selection).
+    bool gridMouseDown(int node_index, juce::Point<float> p, bool popup,
+                       juce::Point<int> screen_pos, bool shift = false);
+    void gridMouseDrag(juce::Point<float> p);
+    void gridMouseUp();
+    // Edits. Each records one undo step, except inside a gesture, which
+    // records once. A generated lane becomes `steps` with the cells it showed.
+    void gridEdit();                       // recordUndo once per gesture
+    void makeLaneDrawn(project::SequencerParams& lane) const;
+    // A lane not in `steps` pitch takes the notes it played into cell_note.
+    void makeLanePitched(project::SequencerParams& lane) const;
+    void setGridNote(const juce::String& id, int lane, int step, int note);
+    int  gridCellNote(const juce::String& id, int lane, int step) const;
+    void setGridCell(const juce::String& id, int lane, int step, bool on);
+    void setGridVelocity(const juce::String& id, int lane, int step, int velocity);
+    bool gridCellOn(const juce::String& id, int lane, int step) const;
+    int  gridCellVelocity(const juce::String& id, int lane, int step) const;
+    void addLane(const juce::String& id);
+    // Replace sequencer `id` by a one-lane step_sequencer with the same id,
+    // settings, position and cables. One undo step.
+    bool convertToStepSequencer(const juce::String& id);
+    // Lane menu, shared by right-click, the keyboard and --canvas-script.
+    // `fields` set the dialog's values; without them a dialog asks.
+    // `step` >= 0 when the menu was opened on a step: it adds Edit Step,
+    // whose fields are "note" (name or number) and "velocity" (1-127).
+    // Returns false when `fields` are invalid; nothing changes then.
+    std::vector<MenuItem> laneMenuItems(const juce::String& id, int lane, int step = -1) const;
+    void showLaneMenu(const juce::String& id, int lane, juce::Point<int> screen_pos,
+                      int step = -1);
+    bool runLaneMenuItem(const juce::String& id, int lane, int chosen,
+                         const juce::var& fields = {}, int step = -1);
+    bool applyLaneItem(const juce::String& id, int lane, int chosen,
+                       const juce::var& fields, int step = -1);
+    // Note and velocity fields under a step; Return applies, Escape cancels.
+    void openStepEditor(const juce::String& id, int lane, int step);
+    // Keyboard: Return on a selected step_sequencer enters its grid, and
+    // in it opens the step editor; arrows move the cell cursor, Space
+    // toggles, Shift+Left/Right set velocity, Shift+Up/Down the note, A-G
+    // and 0-9 type a note, N opens the step editor, M mutes and S solos
+    // the lane, L opens the lane menu, Escape leaves.
+    bool gridKeyPressed(const juce::KeyPress& key);
+    juce::String gridCursorText() const;
+    struct GridCursor { juce::String id; int lane = 0; int step = 0; bool active = false; };
+    GridCursor grid_cursor_;
+    struct GridGesture {
+        // Pending: a click or an erase; Adjust: Shift held, axis not yet chosen.
+        enum class Mode { Pending, Paint, Adjust, Velocity, Pitch };
+        juce::String       id;
+        int                lane = -1, last_step = -1, start_step = -1;
+        Mode               mode = Mode::Pending;
+        bool               paint_on = true;
+        bool               recorded = false;
+        int                note_start = 0, vel_start = 0;
+        juce::Point<float> start;
+    };
+    GridGesture grid_drag_;
+
     // MIDI monitor node: the last kMonitorLines events as text, drained
     // from Live's MonitorState; double-click opens them in a window.
     static constexpr int kMonitorLines = 256;
@@ -669,6 +755,9 @@ private:
     bool                      fit_pending_ = false;
 
     std::unique_ptr<QuickAddPopup>     quick_add_;
+    std::unique_ptr<StepEditor>        step_editor_;
+    struct { juce::String id; int lane = 0, step = 0; } step_editor_at_;
+    void placeStepEditor();   // under its step, after any view change
     std::unique_ptr<juce::FileChooser> chooser_;
 
     // Copied nodes as project-file JSON, shared by every canvas in the

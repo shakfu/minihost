@@ -859,6 +859,8 @@ juce::String liveTopologyFingerprint(const ProjectDocument& doc)
     ProjectDocument stripped = doc;
     stripped.layout.clear();
     for (auto& s : stripped.sequencers) s.params = SequencerParams{};
+    // Lanes, names and channel apply live (LiveEngine::updateStepSequencer).
+    for (auto& s : stripped.step_sequencers) { s.lanes = { SequencerParams{} }; s.names = { {} }; s.channel = 1; }
     for (auto& p : stripped.plugins)    p.state_b64.clear();
     stripped.bpm.reset();
     return serializeProject(stripped);
@@ -1354,8 +1356,11 @@ bool renderProject(LoadedProject& proj,
     // Per-file-input cursors into each MIDI source's sorted event list, so
     // staging a block is a forward walk rather than a rescan.
     std::vector<size_t> midi_cursors(proj.file_midi_inputs.size(), 0);
-    std::vector<MH_MidiEvent> block_midi;   // reused scratch per block
+    // One buffer per MIDI source: mh_graph_set_midi_input_events borrows
+    // the pointer until render_block, so sources must not share one.
+    std::vector<std::vector<MH_MidiEvent>> file_midi(proj.file_midi_inputs.size());
     std::vector<std::vector<MH_MidiEvent>> seq_midi(proj.sequencer_node_ids.size());
+    std::vector<std::vector<MH_MidiEvent>> step_seq_midi(proj.step_sequencer_node_ids.size());
 
     int frame = 0;
     while (frame < total)
@@ -1376,6 +1381,7 @@ bool renderProject(LoadedProject& proj,
         {
             auto& fmi = proj.file_midi_inputs[mi];
             size_t& cur = midi_cursors[mi];
+            auto& block_midi = file_midi[mi];
             block_midi.clear();
             while (cur < fmi.events.size()
                    && fmi.events[cur].sample_offset < block_end)
@@ -1405,6 +1411,23 @@ bool renderProject(LoadedProject& proj,
                             });
             mh_graph_set_midi_input_events(
                 proj.graph->handle(), proj.sequencer_node_ids[q],
+                buf.empty() ? nullptr : buf.data(), (int) buf.size());
+        }
+
+        for (size_t q = 0; q < proj.step_sequencer_node_ids.size(); ++q)
+        {
+            const auto& lanes = doc.step_sequencers[q].lanes;
+            auto& buf = step_seq_midi[q];
+            buf.clear();
+            sequencerLanesEvents(lanes.data(), (int) lanes.size(),
+                                 (double) doc.sample_rate, doc.effectiveBpm(),
+                                 frame, block_end,
+                                 [&](long long at, MH_MidiEvent e) {
+                                     e.sample_offset = (int) (at - frame);
+                                     buf.push_back(e);
+                                 });
+            mh_graph_set_midi_input_events(
+                proj.graph->handle(), proj.step_sequencer_node_ids[q],
                 buf.empty() ? nullptr : buf.data(), (int) buf.size());
         }
 

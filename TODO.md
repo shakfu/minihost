@@ -118,7 +118,7 @@
   - Draw it in the scope's body and window, which are resizable visual views since 2026-12-02.
 
 - [ ] **Desktop: visual nodes, follow-ups.**
-  - Decide whether `meter` and `midi_monitor` become visual nodes (set `visual_size` in their registry entry and paint the body at any size). `sequencer` will: a step preview, planned in `docs/dev/note_patterns.md` (Sequencer UI).
+  - Decide whether `meter` and `midi_monitor` become visual nodes (set `visual_size` in their registry entry and paint the body at any size). `step_sequencer` is one: a step grid edited in its body (`docs/dev/note_patterns.md`).
   - Save as Chain and chain insert rebuild positions as `{x, y}`, so a resized node inside a chain returns at its default size.
   - Untested: the resize cursor (`mouseMove`) and the scope window, which need a display.
 

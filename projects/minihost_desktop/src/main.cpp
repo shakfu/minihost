@@ -2992,12 +2992,20 @@ private:
                 {
                     if (o.reseed && take == 0 && done < frames / 2
                         && done + callback >= frames / 2)
+                    {
                         for (auto s : doc.sequencers)
                         {
                             s.params.seed += 1;
                             if (!engine.updateSequencer(s.id, s.params))
                                 return fail("updateSequencer() failed");
                         }
+                        for (auto s : doc.step_sequencers)
+                        {
+                            for (auto& lane : s.lanes) lane.seed += 1;
+                            if (!engine.updateStepSequencer(s.id, s.lanes))
+                                return fail("updateStepSequencer() failed");
+                        }
+                    }
                     const int n = std::min(callback, frames - done);
                     for (size_t c = 0; c < dev_in.size(); ++c)
                         dev_in_ptrs[c] = dev_in[c].data() + std::min(done, dev_in_frames - n);
@@ -4662,9 +4670,12 @@ private:
     void pushSequencerEdits()
     {
         if (!live_ || !live_->isRunning() || !mainWindow_) return;
-        if (const auto* doc = mainWindow_->currentDocument())
-            for (const auto& s : doc->sequencers)
-                live_->updateSequencer(s.id, s.params);
+        const auto* doc = mainWindow_->currentDocument();
+        if (doc == nullptr) return;
+        for (const auto& s : doc->sequencers)
+            live_->updateSequencer(s.id, s.params);
+        for (const auto& s : doc->step_sequencers)
+            live_->updateStepSequencer(s.id, s.lanes);
     }
 
     void toggleLoop()

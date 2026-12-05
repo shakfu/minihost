@@ -183,7 +183,7 @@ Items the design doc lists as deferred. Surfaced here so they're not forgotten, 
 
 Mirrors the design doc; restated here so PRs that drift toward these get a one-link rejection:
 
-- DAW features (timeline, clip editing, mixer automation curves drawn in-app, time-stretching, take comping).
+- DAW features (timeline, clip editing, mixer automation curves drawn in-app, time-stretching, take comping). Loop-based step editing in a `step_sequencer` node is in scope (`docs/dev/note_patterns.md`).
 
 - Preset browser UI beyond what `read_vstpreset` / `set_state` give us.
 

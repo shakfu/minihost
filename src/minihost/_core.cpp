@@ -29,6 +29,7 @@
 #include "minihost_midi.h"
 #include "minihost_osc.h"
 #include "minihost_vstpreset.h"
+#include "minihost_sequencer.h"
 #include "MidiFile.h"
 
 namespace nb = nanobind;
@@ -4198,6 +4199,58 @@ NB_MODULE(_core, m) {
           nb::arg("controller_state") = nb::none(),
           "Write a .vstpreset file via the C writer. controller_state is "
           "optional; pass None to write only the 'Comp' chunk.");
+
+    // Sequencer note generation, shared with the desktop app.
+    m.def("sequencer_events",
+          [](nb::list lanes, double sample_rate, double bpm, int64_t s0, int64_t s1) {
+              std::vector<MH_SequencerParams> ps(nb::len(lanes));
+              for (size_t i = 0; i < ps.size(); ++i)
+              {
+                  nb::dict d = nb::cast<nb::dict>(lanes[i]);
+                  MH_SequencerParams& p = ps[i];
+                  mh_sequencer_params_default(&p);
+                  auto get = [&](const char* key, auto& field) {
+                      if (!d.contains(key)) throw nb::key_error(key);
+                      field = nb::cast<std::decay_t<decltype(field)>>(d[key]);
+                  };
+                  get("steps", p.steps);     get("rate", p.rate);
+                  get("root", p.root);       get("scale", p.scale);
+                  get("octaves", p.octaves); get("density", p.density);
+                  get("gate", p.gate);       get("vel_min", p.vel_min);
+                  get("vel_max", p.vel_max); get("mutate", p.mutate);
+                  get("seed", p.seed);       get("channel", p.channel);
+                  get("rhythm", p.rhythm);   get("hits", p.hits);
+                  get("rotate", p.rotate);   get("pitch", p.pitch);
+                  get("note", p.note);       get("cells", p.cells);
+                  auto bytes = [&](const char* key, unsigned char* dst) {
+                      std::vector<int> v;
+                      get(key, v);
+                      if (v.size() > 64) throw nb::value_error(key);
+                      for (size_t k = 0; k < v.size(); ++k)
+                          dst[k] = (unsigned char) std::clamp(v[k], 0, 127);
+                  };
+                  bytes("cell_velocity", p.cell_velocity);
+                  bytes("cell_note", p.cell_note);
+                  get("mute", p.mute);       get("solo", p.solo);
+              }
+              std::vector<MH_MidiEvent> buf(256);
+              int n;
+              while ((n = mh_sequencer_lanes_events(ps.data(), (int) ps.size(),
+                                                    sample_rate, bpm, s0, s1, buf.data(),
+                                                    (int) buf.size())) > (int) buf.size())
+                  buf.resize((size_t) n);
+              nb::list out;
+              for (int k = 0; k < n; ++k)
+                  out.append(nb::make_tuple(buf[k].sample_offset, buf[k].status,
+                                            buf[k].data1, buf[k].data2));
+              return out;
+          },
+          nb::arg("lanes"), nb::arg("sample_rate"), nb::arg("bpm"),
+          nb::arg("s0"), nb::arg("s1"),
+          "Merged note-ons and note-offs of sequencer lanes at absolute samples "
+          "[s0, s1), as (offset from s0, status, data1, data2). Each lane is a "
+          "dict of every MH_SequencerParams field, modes as enum values and "
+          "cell arrays as lists.");
 
     // Change notification flag constants
     m.attr("MH_CHANGE_LATENCY")         = MH_CHANGE_LATENCY;

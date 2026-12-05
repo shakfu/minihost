@@ -17,9 +17,15 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Any
 
-from ._sequencer import _llround
-
 STEP = 64
+
+
+def _llround(x: float) -> int:
+    """`std::llround`: half away from zero (Python's round() is half-even)."""
+    r = math.floor(x)
+    if x - r >= 0.5:
+        r += 1
+    return int(r)
 
 
 @dataclass(frozen=True)

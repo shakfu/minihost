@@ -3,6 +3,7 @@
 #include "canvas.h"
 #include "chain_library.h"
 #include "quick_add.h"
+#include "step_editor.h"
 #include "sequencer.h"
 
 #include "minihost_audiofile.h"
@@ -322,11 +323,18 @@ void CanvasComponent::rebuildLayout()
                 // minimum or the height the ports need.
                 n.visual = true;
                 auto size = entry.visual_size;
+                bool saved = false;
                 if (auto it = doc_->layout.find(n.id.toStdString());
                     it != doc_->layout.end() && it->second.w > 0.0f && it->second.h > 0.0f)
-                    size = { it->second.w, it->second.h };
+                { size = { it->second.w, it->second.h }; saved = true; }
                 n.bounds.setSize(std::max(kVisualMinWidth, size.x),
                                  std::max(minVisualHeight(n), size.y));
+                if (n.kind == "step_sequencer")
+                {
+                    // Square cells: the height follows the width and the lanes.
+                    if (!saved) n.bounds.setWidth(gridNaturalWidth(n));
+                    n.bounds.setHeight(gridHeightFor(n, n.bounds.getWidth()));
+                }
             }
             nodes_.push_back(std::move(n));
         }
@@ -781,6 +789,7 @@ void CanvasComponent::paint(juce::Graphics& g)
         if (n.kind == "meter")        paintMeter(g, n);
         if (n.kind == "sequencer")    paintSequencerSteps(g, n);
         if (n.kind == "scope")        paintScope(g, n);
+        if (n.kind == "step_sequencer") paintStepGrid(g, n);
         if (n.kind == "midi_monitor") paintMonitor(g, n);
         if (n.visual)                 paintResizeHandle(g, n);
 
@@ -1430,6 +1439,7 @@ bool CanvasComponent::insertOnEdge(int node_index, int edge_index)
 void CanvasComponent::mouseDown(const juce::MouseEvent& e)
 {
     quick_add_.reset();
+    step_editor_.reset();
     grabKeyboardFocus();
     const auto p = toCanvas(e.position);
     if (scope_.isNotEmpty() && scopeBar().contains(e.position)) { closeChain(); return; }
@@ -1446,6 +1456,7 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
         // Right-click on a node shows the per-node menu; on empty
         // space, the add-node menu.
         const int hit = hitTestNode(p);
+        if (hit >= 0 && gridMouseDown(hit, p, true, e.getScreenPosition())) return;
         if (hit >= 0)
         {
             if (!isSelected(hit)) selectOnly(nodes_[(size_t) hit].id);
@@ -1490,6 +1501,9 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
 
     // Node body -- select, then move the selection.
     const int hit = hitTestNode(p);
+    if (hit >= 0 && !e.mods.isCommandDown()
+        && gridMouseDown(hit, p, false, e.getScreenPosition(), e.mods.isShiftDown()))
+        return;
     if (hit >= 0)
     {
         const auto& id = nodes_[(size_t) hit].id;
@@ -1561,12 +1575,25 @@ void CanvasComponent::mouseDrag(const juce::MouseEvent& e)
         offset_ = pan_start_offset_ + e.getOffsetFromDragStart().toFloat();
         repaint();
     }
+    else if (drag_kind_ == DragKind::GridEdit)
+    {
+        gridMouseDrag(p);
+    }
     else if (drag_kind_ == DragKind::Resizing && resize_node_ >= 0)
     {
         auto& n = nodes_[(size_t) resize_node_];
         const auto d = p - drag_start_;
         n.bounds.setSize(std::max(kVisualMinWidth, resize_start_.getWidth() + d.x),
                          std::max(minVisualHeight(n), resize_start_.getHeight() + d.y));
+        if (n.kind == "step_sequencer")
+        {
+            // Scale, not stretch: whichever drag is larger sets the size.
+            const float from_h = gridWidthForHeight(n, resize_start_.getHeight() + d.y);
+            const float w = std::abs(d.x) >= std::abs(from_h - resize_start_.getWidth())
+                          ? resize_start_.getWidth() + d.x : from_h;
+            n.bounds.setWidth(std::max(kVisualMinWidth, w));
+            n.bounds.setHeight(gridHeightFor(n, n.bounds.getWidth()));
+        }
         syncProxies();
         repaint();
     }
@@ -1612,6 +1639,10 @@ void CanvasComponent::mouseUp(const juce::MouseEvent& e)
         auto [dst_idx, dst_port] = hitTestInputPort(toCanvas(e.position));
         if (dst_idx >= 0 && dst_idx != connect_from_node_)
             addEdgeToDoc(connect_from_node_, dst_idx, dst_port);
+    }
+    else if (drag_kind_ == DragKind::GridEdit)
+    {
+        gridMouseUp();
     }
     else if (drag_kind_ == DragKind::Resizing && resize_node_ >= 0 && doc_ != nullptr)
     {
@@ -1682,6 +1713,7 @@ bool CanvasComponent::keyPressed(const juce::KeyPress& key)
     const int  code = key.getKeyCode();
     const bool cmd  = mods.isCommandDown();
     auto is = [&](char c) { return code == c || code == juce::CharacterFunctions::toLowerCase((juce::juce_wchar) c); };
+    if (gridKeyPressed(key)) return true;
 
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
     { deleteSelection(); return true; }
@@ -2013,6 +2045,10 @@ juce::String CanvasComponent::accessibleDescription(int node_index) const
     if (!from.isEmpty()) parts.add("Input from " + from.joinIntoString(", "));
     if (!to.isEmpty())   parts.add("Output to " + to.joinIntoString(", "));
     parts.addArray(n.problems);
+    if (n.kind == "step_sequencer")
+        parts.add(grid_cursor_.active && grid_cursor_.id == n.id
+                      ? gridCursorText()
+                      : juce::String("Return edits the steps"));
     return parts.joinIntoString(". ");
 }
 
@@ -2038,6 +2074,7 @@ void CanvasComponent::syncProxies()
         keep[n.id] = std::move(p);
     }
     proxies_ = std::move(keep);  // proxies of removed nodes are deleted here
+    placeStepEditor();
 }
 
 // ----- file drops ----- //
@@ -2171,7 +2208,7 @@ void CanvasComponent::showNodeMenu(int node_index, juce::Point<int> screen_pos)
     }
     juce::PopupMenu mn;
     enum { kEditProps = 1, kOpenEditor, kDelete, kPlayFile, kStopFile,
-           kCopy, kDuplicate, kCut, kSaveChain };
+           kCopy, kDuplicate, kCut, kSaveChain, kToStepSequencer };
     const auto& nl = nodes_[(size_t) node_index];
     // Input nodes play their source; output nodes their sink.
     juce::File file;
@@ -2193,6 +2230,7 @@ void CanvasComponent::showNodeMenu(int node_index, juce::Point<int> screen_pos)
         mn.addSeparator();
     }
     if (nl.kind == "plugin") mn.addItem(kOpenEditor, "Open Editor    Return");
+    if (nl.kind == "sequencer") mn.addItem(kToStepSequencer, "Convert to Step Sequencer");
     mn.addItem(kEditProps, "Properties", on_show_properties_ != nullptr);
     mn.addSeparator();
     mn.addItem(kCut,       "Cut          Cmd+X");
@@ -2219,6 +2257,7 @@ void CanvasComponent::showNodeMenu(int node_index, juce::Point<int> screen_pos)
         else if (chosen == kDuplicate) c.duplicateSelection();
         else if (chosen == kDelete)    c.deleteSelection();
         else if (chosen == kSaveChain) c.promptSaveAsChain();
+        else if (chosen == kToStepSequencer) c.convertToStepSequencer(id);
     });
 }
 
@@ -2910,7 +2949,9 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         { error = "drag needs from: [x, y] and to: [x, y]"; return false; }
         const juce::Point<float> a((float) (double) (*from)[0], (float) (double) (*from)[1]);
         const juce::Point<float> b((float) (double) (*to)[0],   (float) (double) (*to)[1]);
-        const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier);
+        // "shift": true holds Shift through the drag.
+        const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier
+                                      | ((bool) op["shift"] ? juce::ModifierKeys::shiftModifier : 0));
         auto src = juce::Desktop::getInstance().getMainMouseSource();
         const auto down = a.transformedBy(viewTransform());
         auto event = [&](juce::Point<float> canvas_pos) {
@@ -2921,7 +2962,7 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         };
         mouseDown(event(a));
         mouseDrag(event(b));
-        mouseUp(event(b));
+        if (!op.hasProperty("release") || (bool) op["release"]) mouseUp(event(b));   // false: hold, for a snapshot
         return true;
     }
     if (name == "click")
@@ -2947,6 +2988,110 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
                                   juce::Time::getCurrentTime(), 1, false);
         mouseDown(ev);
         mouseUp(ev);
+        return true;
+    }
+    if (name == "grid")
+    {
+        // A step_sequencer's geometry, for scripted clicks: "cells" [lane][step]
+        // and "labels" [lane] as [x, y, w, h]; "add"; "on" [lane][step];
+        // "velocity" [lane][step]; "notes" [lane][step]; "cursor" text.
+        const int i = node_index(op["id"]);
+        if (i < 0) return false;
+        const auto& n = nodes_[(size_t) i];
+        const auto* sp = stepSpec(n.id);
+        if (sp == nullptr) { error = n.id + " is not a step_sequencer"; return false; }
+        auto rect = [](juce::Rectangle<float> r) {
+            return juce::var(juce::Array<juce::var>{ r.getX(), r.getY(), r.getWidth(), r.getHeight() });
+        };
+        juce::Array<juce::var> cells, labels, on, vel, notes, mutes, solos;
+        for (int k = 0; k < (int) sp->lanes.size(); ++k)
+        {
+            juce::Array<juce::var> c, o, v, nt;
+            for (int j = 0; j < sp->lanes[(size_t) k].steps; ++j)
+            {
+                c.add(rect(gridCell(n, k, j)));
+                o.add(gridCellOn(n.id, k, j));
+                v.add(gridCellVelocity(n.id, k, j));
+                nt.add(gridCellNote(n.id, k, j));
+            }
+            cells.add(c); on.add(o); vel.add(v); notes.add(nt);
+            labels.add(rect(gridLabel(n, k)));
+            mutes.add(rect(gridToggle(n, k, false)));
+            solos.add(rect(gridToggle(n, k, true)));
+        }
+        result.setProperty("cells", cells);
+        result.setProperty("labels", labels);
+        result.setProperty("on", on);
+        result.setProperty("velocity", vel);
+        result.setProperty("notes", notes);
+        result.setProperty("mute", mutes);
+        result.setProperty("solo", solos);
+        result.setProperty("add", rect(gridRow(n, (int) sp->lanes.size())));
+
+        result.setProperty("cursor", gridCursorText());
+        return true;
+    }
+    if (name == "step_editor")
+    {
+        // The open step editor: "open", and its "note" and "velocity" text.
+        // Given "note" and "velocity", it types them and presses Return;
+        // "error" names an invalid field.
+        result.setProperty("open", step_editor_ != nullptr);
+        if (step_editor_ == nullptr) return true;
+        result.setProperty("note", step_editor_->note());
+        result.setProperty("velocity", step_editor_->velocity());
+        if (!(op.hasProperty("note") && op.hasProperty("velocity"))) return true;
+        step_editor_->setFields(op["note"].toString(), op["velocity"].toString());
+        const auto bad = step_editor_->submit();
+        if (bad.isEmpty()) step_editor_.reset();   // what the queued close does
+        result.setProperty("open", step_editor_ != nullptr);
+        if (bad.isNotEmpty()) { error = "invalid " + bad; return false; }
+        return true;
+    }
+    if (name == "lane_menu")
+    {
+        // A right-click on a lane, or on its step "step": result "items"
+        // [{text, enabled}]; runs the item whose text starts with "choose",
+        // with "fields" for its dialog.
+        const int i = node_index(op["id"]);
+        if (i < 0) return false;
+        const auto id = nodes_[(size_t) i].id;
+        const int lane = (int) op["lane"];
+        const auto* sp = stepSpec(id);
+        if (sp == nullptr || lane < 0 || lane >= (int) sp->lanes.size())
+        { error = "no lane " + juce::String(lane) + " in " + id; return false; }
+        juce::Array<juce::var> items;
+        int chosen = 0;
+        const auto choose = op["choose"].toString();
+        const int step = op.hasProperty("step") ? (int) op["step"] : -1;
+        for (const auto& item : laneMenuItems(id, lane, step))
+        {
+            if (item.id == 0) continue;
+            auto* o = new juce::DynamicObject();
+            o->setProperty("text", item.text);
+            o->setProperty("enabled", item.enabled);
+            items.add(juce::var(o));
+            if (choose.isNotEmpty() && item.text.startsWith(choose) && item.enabled)
+                chosen = item.id;
+        }
+        result.setProperty("items", items);
+        if (choose.isNotEmpty())
+        {
+            if (chosen == 0) { error = "no enabled item " + choose; return false; }
+            if (!runLaneMenuItem(id, lane, chosen,
+                                 op["fields"].isObject() ? op["fields"]
+                                                         : juce::var(new juce::DynamicObject()),
+                                 step))
+            { error = "invalid fields for " + choose; return false; }
+        }
+        return true;
+    }
+    if (name == "convert_to_step_sequencer")
+    {
+        const int i = node_index(op["id"]);
+        if (i < 0) return false;
+        if (!convertToStepSequencer(nodes_[(size_t) i].id))
+        { error = op["id"].toString() + " is not a sequencer"; return false; }
         return true;
     }
     if (name == "fit")
@@ -3779,6 +3924,927 @@ void CanvasComponent::showChainMenu(const juce::String& cid, juce::Point<int> sc
         [sp = SafePointer<CanvasComponent>(this), cid](int chosen) {
             if (sp != nullptr && chosen != 0) sp->runChainMenuItem(cid, chosen);
         });
+}
+
+
+// ----- step sequencer grid ----- //
+
+namespace {
+enum LaneItem {
+    kLaneEuclid = 1, kLaneRandom, kLaneReroll, kLaneClear, kLaneSteps,
+    kLaneNote, kLaneScale, kLaneRename, kLaneAdd, kLaneDelete, kLaneSetNote
+};
+
+// MIDI note names with 36 = C2 (middle C 60 = C4), as the note dialogs say.
+juce::String noteName(int note)
+{
+    static const char* names[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    return juce::String(names[note % 12]) + juce::String(note / 12 - 1);
+}
+
+// "39", "Eb2", "d#2", "C-1" -> 0-127; nullopt for anything else.
+std::optional<int> parseNote(const juce::String& text)
+{
+    const auto t = text.trim();
+    if (t.isEmpty()) return std::nullopt;
+    int note = 0;
+    if (t.containsOnly("0123456789"))
+    {
+        if (t.length() > 3) return std::nullopt;
+        note = t.getIntValue();
+    }
+    else
+    {
+        static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A-G
+        const auto letter = juce::CharacterFunctions::toUpperCase(t[0]);
+        if (letter < 'A' || letter > 'G') return std::nullopt;
+        int i = 1, semi = base[letter - 'A'];
+        if (t[i] == '#') { ++semi; ++i; }
+        else if (t[i] == 'b') { --semi; ++i; }
+        const auto octave = t.substring(i);
+        const auto digits = octave.startsWithChar('-') ? octave.substring(1) : octave;
+        if (digits.isEmpty() || digits.length() > 2 || !digits.containsOnly("0123456789"))
+            return std::nullopt;
+        note = (octave.getIntValue() + 1) * 12 + semi;
+    }
+    if (note < 0 || note > 127) return std::nullopt;
+    return note;
+}
+// The grid at scale 1; gridScale multiplies all of it.
+constexpr float kGridLabelWidth = 76.0f;
+constexpr float kGridCell       = 28.0f;   // square
+constexpr float kGridAddRow     = 16.0f;
+constexpr float kGridFont       = 11.0f;
+constexpr float kGridToggle     = 12.0f;
+constexpr int   kStepVelocity   = 100;   // a step turned on by hand
+constexpr int   kStepNote       = 48;    // C3: a new lane's note
+const juce::Colour kMuteOn(0xffe5a04b);
+const juce::Colour kSoloOn(0xffe8d44d);
+const juce::Colour kCellOn(0xff9ad0a8);
+const juce::Colour kCellOff(0xff23262b);
+} // namespace
+
+
+project::StepSequencerNodeSpec* CanvasComponent::stepSpec(const juce::String& id) const
+{
+    if (doc_ == nullptr) return nullptr;
+    for (auto& s : doc_->step_sequencers)
+        if (s.id == id) return &s;
+    return nullptr;
+}
+
+juce::Rectangle<float> CanvasComponent::gridArea(const NodeLayout& n) const
+{
+    // Below the subtitle, clear of the resize handle, as a scope.
+    return n.bounds.withTrimmedTop(kHeaderHeight + 15.0f)
+                   .withTrimmedBottom(kResizeHandle - 4.0f).reduced(8.0f, 4.0f);
+}
+
+namespace {
+// Width and height of a step sequencer's grid at scale 1.
+juce::Point<float> gridNatural(const project::StepSequencerNodeSpec* s)
+{
+    int lanes = 0, steps = 1;
+    if (s != nullptr)
+    {
+        lanes = (int) s->lanes.size();
+        for (const auto& l : s->lanes) steps = std::max(steps, l.steps);
+    }
+    return { kGridLabelWidth + kGridCell * (float) steps, kGridCell * (float) lanes + kGridAddRow };
+}
+} // namespace
+
+float CanvasComponent::gridScale(const NodeLayout& n) const
+{
+    const auto nat = gridNatural(stepSpec(n.id));
+    const auto a = gridArea(n);
+    return std::max(0.05f, std::min(a.getWidth() / nat.x, a.getHeight() / nat.y));
+}
+
+float CanvasComponent::gridHeightFor(const NodeLayout& n, float width) const
+{
+    const auto nat = gridNatural(stepSpec(n.id));
+    const auto a = gridArea(n);
+    const float chrome_w = n.bounds.getWidth() - a.getWidth();
+    const float chrome_h = n.bounds.getHeight() - a.getHeight();
+    return chrome_h + nat.y * (width - chrome_w) / nat.x;
+}
+
+float CanvasComponent::gridWidthForHeight(const NodeLayout& n, float height) const
+{
+    const auto nat = gridNatural(stepSpec(n.id));
+    const auto a = gridArea(n);
+    const float chrome_w = n.bounds.getWidth() - a.getWidth();
+    const float chrome_h = n.bounds.getHeight() - a.getHeight();
+    return chrome_w + nat.x * (height - chrome_h) / nat.y;
+}
+
+float CanvasComponent::gridNaturalWidth(const NodeLayout& n) const
+{
+    return gridNatural(stepSpec(n.id)).x + n.bounds.getWidth() - gridArea(n).getWidth();
+}
+
+juce::Rectangle<float> CanvasComponent::gridRow(const NodeLayout& n, int row) const
+{
+    const auto* s = stepSpec(n.id);
+    const int lanes = s != nullptr ? (int) s->lanes.size() : 0;
+    const float k = gridScale(n);
+    const auto a = gridArea(n);
+    const float w = gridNatural(s).x * k, cell = kGridCell * k;
+    if (row >= lanes) return { a.getX(), a.getY() + cell * (float) lanes, w, kGridAddRow * k };
+    return { a.getX(), a.getY() + cell * (float) row, w, cell };
+}
+
+juce::Rectangle<float> CanvasComponent::gridLabel(const NodeLayout& n, int lane) const
+{
+    return gridRow(n, lane).removeFromLeft(kGridLabelWidth * gridScale(n));
+}
+
+juce::Rectangle<float> CanvasComponent::gridCell(const NodeLayout& n, int lane, int step) const
+{
+    const auto* s = stepSpec(n.id);
+    if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return {};
+    const auto row = gridRow(n, lane);
+    const float k = gridScale(n), cell = kGridCell * k;
+    return { row.getX() + kGridLabelWidth * k + cell * (float) step, row.getY(), cell, cell };
+}
+
+juce::Rectangle<float> CanvasComponent::gridToggle(const NodeLayout& n, int lane, bool solo) const
+{
+    const auto label = gridLabel(n, lane);
+    const float k = gridScale(n);
+    const float size = kGridToggle * k;
+    const float x = label.getRight() - 2.0f * k - (solo ? 1 : 2) * (size + 2.0f * k);
+    return { x, label.getCentreY() - size / 2.0f, size, size };
+}
+
+bool CanvasComponent::laneSilenced(const project::StepSequencerNodeSpec& s, int lane) const
+{
+    bool any_solo = false;
+    for (const auto& l : s.lanes) any_solo |= l.solo != 0;
+    const auto& l = s.lanes[(size_t) lane];
+    return l.mute != 0 || (any_solo && l.solo == 0);
+}
+
+void CanvasComponent::toggleLaneFlag(const juce::String& id, int lane, bool solo)
+{
+    auto* s = stepSpec(id);
+    if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return;
+    recordUndo();
+    auto& l = s->lanes[(size_t) lane];
+    int& flag = solo ? l.solo : l.mute;
+    flag = flag ? 0 : 1;
+    repaint();
+}
+
+CanvasComponent::GridHit CanvasComponent::hitTestGrid(const NodeLayout& n,
+                                                      juce::Point<float> p) const
+{
+    GridHit h;
+    const auto* s = stepSpec(n.id);
+    if (s == nullptr || !gridArea(n).contains(p)) return h;
+    const int lanes = (int) s->lanes.size();
+
+    for (int k = 0; k <= lanes; ++k)
+    {
+        if (!gridRow(n, k).contains(p)) continue;
+        if (k == lanes) { h.add = true; return h; }
+        h.lane = k;
+        // The toggles' hit areas span the row's height.
+        for (bool solo : { false, true })
+            if (gridToggle(n, k, solo).expanded(1.0f, 4.0f).contains(p))
+            { (solo ? h.solo : h.mute) = true; return h; }
+        if (gridLabel(n, k).contains(p)) { h.label = true; return h; }
+        const auto first = gridCell(n, k, 0);
+        const int j = (int) ((p.x - first.getX()) / first.getWidth());
+        if (j < 0 || j >= s->lanes[(size_t) k].steps) return {};   // past a shorter lane
+        h.step = j;
+        return h;
+    }
+    return h;
+}
+
+long long CanvasComponent::gridPassStart(const project::SequencerParams& lane) const
+{
+    if (!(activity_.live && activity_.playing) || doc_ == nullptr) return 0;
+    const double bpm  = activity_.bpm > 0.0 ? activity_.bpm : doc_->effectiveBpm();
+    const double step = lane.rate * 60.0 * doc_->sample_rate / bpm;
+    if (step < 1.0) return 0;
+    const long long cur = (long long) ((double) activity_.position / step);
+    return (cur / lane.steps) * lane.steps;
+}
+
+void CanvasComponent::paintStepGrid(juce::Graphics& g, const NodeLayout& n) const
+{
+    const auto* s = stepSpec(n.id);
+    if (s == nullptr) return;
+    const float sc = gridScale(n);
+    g.setColour(kWell);
+    g.fillRect(gridArea(n));
+    const bool running = activity_.live && activity_.playing;
+    const double bpm = activity_.bpm > 0.0 ? activity_.bpm : doc_->effectiveBpm();
+    for (int k = 0; k < (int) s->lanes.size(); ++k)
+    {
+        const auto& lane = s->lanes[(size_t) k];
+        // Label, with the rhythm when it is generated.
+        const auto label = gridLabel(n, k);
+        g.setColour(kSubtitle);
+        g.setFont(juce::FontOptions(kGridFont * sc));
+        juce::String text = s->names[(size_t) k].isNotEmpty() ? s->names[(size_t) k]
+                                                              : "lane " + juce::String(k + 1);
+        if (lane.rhythm == MH_SEQ_RHYTHM_EUCLIDEAN) text << " E" << lane.hits;
+        if (lane.rhythm == MH_SEQ_RHYTHM_RANDOM)    text << " ~";
+        auto text_area = label.reduced(3.0f * sc, 0.0f);
+        text_area.setRight(gridToggle(n, k, false).getX() - sc);
+        g.drawFittedText(text, text_area.toNearestInt(),
+                         juce::Justification::centredLeft, 1, 0.8f);
+        for (bool solo : { false, true })
+        {
+            const auto box = gridToggle(n, k, solo);
+            const bool on = (solo ? lane.solo : lane.mute) != 0;
+            g.setColour(on ? (solo ? kSoloOn : kMuteOn) : kCellOff.brighter(0.3f));
+            g.fillRoundedRectangle(box, 2.0f * sc);
+            g.setColour(on ? juce::Colours::black : kSubtitle);
+            g.setFont(juce::FontOptions(box.getHeight() - 3.0f * sc, juce::Font::bold));
+            g.drawText(solo ? "S" : "M", box, juce::Justification::centred, false);
+        }
+        const float alpha = laneSilenced(*s, k) ? 0.35f : 1.0f;
+
+        const long long pass = gridPassStart(lane);
+        const double step_len = lane.rate * 60.0 * doc_->sample_rate / bpm;
+        const long long cur = running && step_len >= 1.0
+                            ? (long long) ((double) activity_.position / step_len) : -1;
+        const int beat = std::max(1, (int) std::lround(1.0 / lane.rate));
+        for (int j = 0; j < lane.steps; ++j)
+        {
+            const auto cell = gridCell(n, k, j).reduced(sc);
+            const auto st = project::sequencerStep(lane, pass + j);
+            g.setColour(j % beat == 0 ? kCellOff.brighter(0.15f) : kCellOff);
+            g.fillRect(cell);
+            if (st.on)
+            {
+                // The note in the cell, the velocity as a bar along its bottom.
+                g.setColour(kCellOn.withMultipliedAlpha(alpha));
+                g.fillRect(cell);
+                auto text_area = cell;
+                const auto track = text_area.removeFromBottom(cell.getHeight() * 0.2f)
+                                            .reduced(2.0f * sc, sc);
+                g.setColour(kCellOn.darker(0.6f).withMultipliedAlpha(alpha));
+                g.fillRect(track);
+                g.setColour(kCellOff.withMultipliedAlpha(alpha));
+                g.fillRect(track.withWidth(track.getWidth() * (float) st.velocity / 127.0f));
+                const juce::Font font(juce::FontOptions(kGridFont * sc));
+                auto name = noteName(st.note);
+                if (juce::GlyphArrangement::getStringWidth(font, name) > text_area.getWidth() - 2.0f)
+                    name = name.trimCharactersAtEnd("-0123456789");   // C#3 -> C#
+                if (juce::GlyphArrangement::getStringWidth(font, name) <= text_area.getWidth() - 2.0f)
+                {
+                    g.setColour(juce::Colours::black.withMultipliedAlpha(alpha));
+                    g.setFont(font);
+                    g.drawText(name, text_area, juce::Justification::centred, false);
+                }
+            }
+            if (pass + j == cur)
+            {
+                g.setColour(kSelection.withAlpha(0.7f));
+                g.drawRect(cell, sc);
+            }
+        }
+        if (grid_cursor_.active && grid_cursor_.id == n.id && grid_cursor_.lane == k)
+        {
+            g.setColour(kSelection);
+            g.drawRect(gridCell(n, k, grid_cursor_.step), 2.0f * sc);
+        }
+    }
+    // While a bar is dragged, its value above it.
+    const auto& d = grid_drag_;
+    if (d.id == n.id && (d.mode == GridGesture::Mode::Pitch || d.mode == GridGesture::Mode::Velocity))
+    {
+        const auto& lane = s->lanes[(size_t) d.lane];
+        const auto st = project::sequencerStep(lane, gridPassStart(lane) + d.start_step);
+        const auto text = d.mode == GridGesture::Mode::Pitch
+                        ? noteName(st.note) + " (" + juce::String(st.note) + ")"
+                        : "vel " + juce::String(st.velocity);
+        const juce::Font font(juce::FontOptions(12.0f * sc, juce::Font::bold));
+        const float w = juce::GlyphArrangement::getStringWidth(font, text) + 10.0f * sc;
+        const auto cell = gridCell(n, d.lane, d.start_step);
+        auto box = juce::Rectangle<float>(w, 18.0f * sc)
+                       .withCentre({ cell.getCentreX(), cell.getY() - 11.0f * sc });
+        box = box.constrainedWithin(n.bounds);
+        g.setColour(juce::Colours::black.withAlpha(0.85f));
+        g.fillRoundedRectangle(box, 3.0f);
+        g.setColour(juce::Colours::white);
+        g.setFont(font);
+        g.drawText(text, box, juce::Justification::centred, false);
+    }
+    const auto add = gridRow(n, (int) s->lanes.size());
+    g.setColour(kSubtitle.withAlpha((int) s->lanes.size() < project::StepSequencerNodeSpec::kMaxLanes
+                                        ? 0.8f : 0.3f));
+    g.setFont(juce::FontOptions(kGridFont * sc));
+    g.drawText("+ lane", add.reduced(3.0f * sc, 0.0f), juce::Justification::centredLeft, false);
+}
+
+void CanvasComponent::gridEdit()
+{
+    if (grid_drag_.recorded) { triggerAsyncUpdate(); return; }
+    if (drag_kind_ == DragKind::GridEdit) grid_drag_.recorded = true;
+    recordUndo();
+}
+
+void CanvasComponent::makeLaneDrawn(project::SequencerParams& lane) const
+{
+    if (lane.rhythm == MH_SEQ_RHYTHM_STEPS) return;
+    // The cells the lane showed: its first pass, without mutation.
+    auto base = lane;
+    base.mutate = 0.0;
+    uint64_t cells = 0;
+    for (int j = 0; j < lane.steps; ++j)
+        if (project::sequencerStep(base, j).on) cells |= 1ull << j;
+    lane.cells  = cells;
+    lane.rhythm = MH_SEQ_RHYTHM_STEPS;
+}
+
+bool CanvasComponent::convertToStepSequencer(const juce::String& id)
+{
+    const int i = indexOf(id);
+    auto& seqs = doc_->sequencers;
+    const auto it = std::find_if(seqs.begin(), seqs.end(),
+                                 [&id](const auto& s) { return s.id == id; });
+    if (i < 0 || it == seqs.end()) return false;
+    recordUndo();
+    // Same id, so cables, chain membership and selection carry over. The
+    // node keeps its place but takes the step sequencer's default size.
+    project::StepSequencerNodeSpec s;
+    s.id      = id;
+    s.channel = it->params.channel;
+    s.names.push_back("lane 1");
+    s.lanes.push_back(it->params);
+    seqs.erase(it);
+    doc_->step_sequencers.push_back(std::move(s));
+    auto& pos = doc_->layout[id.toStdString()];
+    pos = { nodes_[(size_t) i].bounds.getX(), nodes_[(size_t) i].bounds.getY(), 0.0f, 0.0f };
+    FlagOff no_adopt(adopting_);
+    rebuildLayout();
+    repaint();
+    return true;
+}
+
+bool CanvasComponent::gridCellOn(const juce::String& id, int lane, int step) const
+{
+    const auto* s = stepSpec(id);
+    if (s == nullptr) return false;
+    const auto& p = s->lanes[(size_t) lane];
+    return project::sequencerStep(p, gridPassStart(p) + step).on != 0;
+}
+
+int CanvasComponent::gridCellVelocity(const juce::String& id, int lane, int step) const
+{
+    const auto* s = stepSpec(id);
+    if (s == nullptr) return 0;
+    const auto& p = s->lanes[(size_t) lane];
+    return project::sequencerStep(p, gridPassStart(p) + step).velocity;
+}
+
+void CanvasComponent::setGridCell(const juce::String& id, int lane, int step, bool on)
+{
+    auto* s = stepSpec(id);
+    if (s == nullptr || gridCellOn(id, lane, step) == on) return;
+    gridEdit();
+    auto& p = s->lanes[(size_t) lane];
+    makeLaneDrawn(p);
+    if (on)
+    {
+        p.cells |= 1ull << step;
+        p.cell_velocity[step] = (unsigned char) kStepVelocity;
+    }
+    else p.cells &= ~(1ull << step);
+    repaint();
+}
+
+void CanvasComponent::makeLanePitched(project::SequencerParams& lane) const
+{
+    if (lane.pitch == MH_SEQ_PITCH_STEPS) return;
+    auto base = lane;
+    base.mutate = 0.0;
+    for (int j = 0; j < lane.steps; ++j)
+        lane.cell_note[j] = (unsigned char) project::sequencerStep(base, j).note;
+    lane.pitch = MH_SEQ_PITCH_STEPS;
+}
+
+int CanvasComponent::gridCellNote(const juce::String& id, int lane, int step) const
+{
+    const auto* s = stepSpec(id);
+    if (s == nullptr) return 0;
+    const auto& p = s->lanes[(size_t) lane];
+    return project::sequencerStep(p, gridPassStart(p) + step).note;
+}
+
+void CanvasComponent::setGridNote(const juce::String& id, int lane, int step, int note)
+{
+    auto* s = stepSpec(id);
+    note = juce::jlimit(0, 127, note);
+    if (s == nullptr || gridCellNote(id, lane, step) == note) return;
+    gridEdit();
+    auto& p = s->lanes[(size_t) lane];
+    makeLanePitched(p);
+    p.cell_note[step] = (unsigned char) note;
+    repaint();
+}
+
+void CanvasComponent::setGridVelocity(const juce::String& id, int lane, int step, int velocity)
+{
+    auto* s = stepSpec(id);
+    velocity = juce::jlimit(1, 127, velocity);
+    if (s == nullptr || s->lanes[(size_t) lane].cell_velocity[step] == velocity) return;
+    gridEdit();
+    s->lanes[(size_t) lane].cell_velocity[step] = (unsigned char) velocity;
+    repaint();
+}
+
+void CanvasComponent::addLane(const juce::String& id)
+{
+    auto* s = stepSpec(id);
+    if (s == nullptr || (int) s->lanes.size() >= project::StepSequencerNodeSpec::kMaxLanes)
+        return;
+    recordUndo();
+    // A drawn, empty lane with the last lane's grid, at C3.
+    project::SequencerParams p;
+    const auto& last = s->lanes.back();
+    p.steps   = last.steps;
+    p.rate    = last.rate;
+    p.channel = s->channel;
+    p.rhythm  = MH_SEQ_RHYTHM_STEPS;
+    p.pitch   = MH_SEQ_PITCH_FIXED;
+    p.note    = kStepNote;
+    s->lanes.push_back(p);
+    s->names.push_back("lane " + juce::String((int) s->lanes.size()));
+    FlagOff no_adopt(adopting_);
+    rebuildLayout();
+    repaint();
+}
+
+bool CanvasComponent::gridMouseDown(int node_index, juce::Point<float> p, bool popup,
+                                    juce::Point<int> screen_pos, bool shift)
+{
+    const auto& n = nodes_[(size_t) node_index];
+    if (n.kind != "step_sequencer") return false;
+    const auto hit = hitTestGrid(n, p);
+    if (hit.lane < 0 && !hit.add) return false;
+    const auto id = n.id;
+    // Shift on anything but an on cell extends the selection, as elsewhere.
+    if (shift && (hit.step < 0 || hit.label || !gridCellOn(id, hit.lane, hit.step)))
+        return false;
+    selectOnly(id);
+    if (popup)
+    {
+        if (hit.lane < 0) return false;
+        showLaneMenu(id, hit.lane, screen_pos, hit.label ? -1 : hit.step);
+        return true;
+    }
+    if (hit.add) { addLane(id); return true; }
+    if (hit.mute || hit.solo) { toggleLaneFlag(id, hit.lane, hit.solo); return true; }
+    if (hit.label) return false;   // the label moves the node, as the header does
+    // A click on a cell also takes the keyboard, so a note can be typed.
+    grid_cursor_ = { id, hit.lane, hit.step, true };
+    grid_drag_ = {};
+    grid_drag_.id = id;
+    grid_drag_.lane = hit.lane;
+    grid_drag_.start_step = grid_drag_.last_step = hit.step;
+    grid_drag_.start = p;
+    drag_kind_ = DragKind::GridEdit;
+    if (shift)
+    {
+        grid_drag_.mode       = GridGesture::Mode::Adjust;
+        grid_drag_.note_start = gridCellNote(id, hit.lane, hit.step);
+        grid_drag_.vel_start  = gridCellVelocity(id, hit.lane, hit.step);
+    }
+    else if (gridCellOn(id, hit.lane, hit.step))
+        grid_drag_.mode = GridGesture::Mode::Pending;   // a click turns it off, a drag erases
+    else
+    {
+        grid_drag_.mode     = GridGesture::Mode::Paint;
+        grid_drag_.paint_on = true;
+        setGridCell(id, hit.lane, hit.step, true);
+    }
+    syncProxies();
+    repaint();
+    return true;
+}
+
+void CanvasComponent::gridMouseDrag(juce::Point<float> p)
+{
+    auto& d = grid_drag_;
+    const int i = indexOf(d.id);
+    if (i < 0) return;
+    const auto& n = nodes_[(size_t) i];
+    const auto delta = p - d.start;
+    const bool moved = std::max(std::abs(delta.x), std::abs(delta.y)) >= 3.0f;
+    if (d.mode == GridGesture::Mode::Pending)
+    {
+        if (!moved) return;
+        d.mode = GridGesture::Mode::Paint;
+        d.paint_on = false;
+        setGridCell(d.id, d.lane, d.start_step, false);
+    }
+    if (d.mode == GridGesture::Mode::Adjust)
+    {
+        // The first movement picks the value: up/down the note, left/right the velocity.
+        if (!moved) return;
+        d.mode = std::abs(delta.y) > std::abs(delta.x) ? GridGesture::Mode::Pitch
+                                                       : GridGesture::Mode::Velocity;
+    }
+    if (d.mode == GridGesture::Mode::Pitch)
+    {
+        // A semitone per 4 pixels, up is higher.
+        setGridNote(d.id, d.lane, d.start_step, d.note_start - (int) std::lround(delta.y / 4.0f));
+        return;
+    }
+    if (d.mode == GridGesture::Mode::Velocity)
+    {
+        // One velocity step per pixel, right is louder.
+        setGridVelocity(d.id, d.lane, d.start_step, d.vel_start + (int) std::lround(delta.x));
+        return;
+    }
+    // Paint along the lane, every cell between the last one and here.
+    const int steps = stepSpec(d.id)->lanes[(size_t) d.lane].steps;
+    const auto first = gridCell(n, d.lane, 0);
+    const int to = juce::jlimit(0, steps - 1, (int) ((p.x - first.getX()) / first.getWidth()));
+    for (int j = std::min(d.last_step, to); j <= std::max(d.last_step, to); ++j)
+        setGridCell(d.id, d.lane, j, d.paint_on);
+    d.last_step = to;
+    grid_cursor_.step = to;
+}
+
+void CanvasComponent::gridMouseUp()
+{
+    auto& d = grid_drag_;
+    if (d.mode == GridGesture::Mode::Pending)   // a click on an on cell
+        setGridCell(d.id, d.lane, d.start_step, false);
+    grid_drag_ = {};
+    repaint();
+}
+
+std::vector<CanvasComponent::MenuItem> CanvasComponent::laneMenuItems(const juce::String& id,
+                                                                     int lane, int step) const
+{
+    const auto* s = stepSpec(id);
+    const bool many = s != nullptr && s->lanes.size() > 1;
+    const bool room = s != nullptr && (int) s->lanes.size() < project::StepSequencerNodeSpec::kMaxLanes;
+    juce::ignoreUnused(lane);
+    std::vector<MenuItem> items;
+    if (step >= 0)
+        items = { { kLaneSetNote, "Edit Step " + juce::String(step + 1) + "...", true },
+                  { 0, {}, false } };
+    std::vector<MenuItem> rest {
+        { kLaneEuclid, "Euclidean...", true },
+        { kLaneRandom, "Random...", true },
+        { kLaneReroll, "Re-roll Seed", true },
+        { kLaneClear,  "Clear", true },
+        { 0, {}, false },
+        { kLaneSteps,  "Steps and Rate...", true },
+        { kLaneNote,   "Fixed Note...", true },
+        { kLaneScale,  "Scale Pitch...", true },
+        { kLaneRename, "Rename...", true },
+        { 0, {}, false },
+        { kLaneAdd,    "Add Lane", room },
+        { kLaneDelete, "Delete Lane", many },
+    };
+    items.insert(items.end(), rest.begin(), rest.end());
+    return items;
+}
+
+void CanvasComponent::showLaneMenu(const juce::String& id, int lane, juce::Point<int> screen_pos,
+                                   int step)
+{
+    juce::PopupMenu m;
+    for (const auto& item : laneMenuItems(id, lane, step))
+        if (item.id == 0) m.addSeparator();
+        else m.addItem(item.id, item.text, item.enabled);
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ screen_pos, screen_pos }),
+        [sp = SafePointer<CanvasComponent>(this), id, lane, step](int chosen) {
+            if (sp != nullptr && chosen != 0) sp->runLaneMenuItem(id, lane, chosen, {}, step);
+        });
+}
+
+bool CanvasComponent::runLaneMenuItem(const juce::String& id, int lane, int chosen,
+                                      const juce::var& fields, int step)
+{
+    const auto* s = stepSpec(id);
+    if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return false;
+    const auto& p = s->lanes[(size_t) lane];
+    if (fields.isObject()) return applyLaneItem(id, lane, chosen, fields, step);
+
+    // Items without settings apply now; the rest ask in a small dialog.
+    juce::String title;
+    auto* aw = new juce::AlertWindow({}, {}, juce::MessageBoxIconType::NoIcon, this);
+    switch (chosen)
+    {
+        case kLaneEuclid:
+            title = "Euclidean rhythm";
+            aw->addTextEditor("hits", juce::String(p.hits), "hits (0-" + juce::String(p.steps) + ")");
+            aw->addTextEditor("rotate", juce::String(p.rotate), "rotate (steps)");
+            break;
+        case kLaneRandom:
+            title = "Random rhythm";
+            aw->addTextEditor("density", juce::String(p.density, 2), "density: chance a step plays (0-1)");
+            break;
+        case kLaneSteps:
+        {
+            title = "Steps and rate";
+            aw->addTextEditor("steps", juce::String(p.steps), "steps (1-64)");
+            juce::StringArray rates;
+            int idx = 3;
+            for (size_t r = 0; r < project::sequencerRates().size(); ++r)
+            {
+                rates.add(project::sequencerRates()[r].first);
+                if (std::abs(project::sequencerRates()[r].second - p.rate) < 1e-9) idx = (int) r;
+            }
+            aw->addComboBox("rate", rates, "step length");
+            aw->getComboBoxComponent("rate")->setSelectedItemIndex(idx);
+            break;
+        }
+        case kLaneNote:
+            title = "Fixed note";
+            aw->addTextEditor("note", juce::String(p.note), "MIDI note (36 = C2 kick)");
+            break;
+        case kLaneScale:
+            title = "Scale pitch";
+            aw->addComboBox("scale", project::scaleNames(), "scale");
+            aw->getComboBoxComponent("scale")->setSelectedItemIndex(p.scale);
+            aw->addTextEditor("root", juce::String(p.root), "root note (MIDI)");
+            aw->addTextEditor("octaves", juce::String(p.octaves), "octaves (1-4)");
+            break;
+        case kLaneRename:
+            title = "Rename lane";
+            aw->addTextEditor("name", s->names[(size_t) lane], "name");
+            break;
+        case kLaneSetNote:
+            delete aw;
+            if (step < 0 || step >= p.steps) return false;
+            openStepEditor(id, lane, step);
+            return true;
+        default:
+            delete aw;
+            return applyLaneItem(id, lane, chosen, juce::var(new juce::DynamicObject()), step);
+    }
+    aw->setName(title);
+    aw->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    aw->enterModalState(true, juce::ModalCallbackFunction::create(
+        [sp = SafePointer<CanvasComponent>(this), aw, id, lane, chosen, step](int r) {
+            if (sp == nullptr || r != 1) return;
+            auto* o = new juce::DynamicObject();
+            for (const char* key : { "hits", "rotate", "density", "steps", "note",
+                                     "root", "octaves", "name" })
+                if (auto* te = aw->getTextEditor(key)) o->setProperty(key, te->getText());
+            if (auto* cb = aw->getComboBoxComponent("rate"))
+                o->setProperty("rate", project::sequencerRates()[(size_t) juce::jmax(0,
+                                   cb->getSelectedItemIndex())].second);
+            if (auto* cb = aw->getComboBoxComponent("scale"))
+                o->setProperty("scale", project::scaleNames()[juce::jmax(0, cb->getSelectedItemIndex())]);
+            sp->applyLaneItem(id, lane, chosen, juce::var(o), step);
+        }), /*deleteWhenDismissed=*/true);
+    return true;
+}
+
+bool CanvasComponent::applyLaneItem(const juce::String& id, int lane, int chosen,
+                                    const juce::var& f, int step)
+{
+    auto* s = stepSpec(id);
+    if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return false;
+    if (chosen == kLaneSetNote)
+    {
+        // Sets the step's note and velocity, either optional, and turns it
+        // on, as one undo step.
+        if (step < 0 || step >= s->lanes[(size_t) lane].steps) return false;
+        std::optional<int> note, velocity;
+        if (f.hasProperty("note") && (note = parseNote(f["note"].toString())) == std::nullopt)
+            return false;
+        if (f.hasProperty("velocity"))
+        {
+            const auto v = f["velocity"].toString().trim();
+            if (v.isEmpty() || v.length() > 3 || !v.containsOnly("0123456789")
+                || v.getIntValue() < 1 || v.getIntValue() > 127)
+                return false;
+            velocity = v.getIntValue();
+        }
+        UndoGroup group(*this);
+        setGridCell(id, lane, step, true);
+        if (note) setGridNote(id, lane, step, *note);
+        if (velocity) setGridVelocity(id, lane, step, *velocity);
+        if (grid_cursor_.id == id) syncProxies();
+        return true;
+    }
+    auto num = [&](const char* key, double dflt) {
+        const auto v = f[key];
+        return v.isVoid() ? dflt : (v.isString() ? v.toString().getDoubleValue() : (double) v);
+    };
+    if (chosen == kLaneAdd) { addLane(id); return true; }
+    if (chosen == kLaneDelete && s->lanes.size() <= 1) return false;
+    recordUndo();
+    auto& p = s->lanes[(size_t) lane];
+    switch (chosen)
+    {
+        case kLaneEuclid:
+            p.rhythm = MH_SEQ_RHYTHM_EUCLIDEAN;
+            p.hits   = (int) num("hits", p.hits);
+            p.rotate = (int) num("rotate", p.rotate);
+            break;
+        case kLaneRandom:
+            p.rhythm  = MH_SEQ_RHYTHM_RANDOM;
+            p.density = num("density", p.density);
+            break;
+        case kLaneReroll:
+            p.seed = (uint32_t) juce::Random::getSystemRandom().nextInt();
+            if (f.hasProperty("seed")) p.seed = (uint32_t) (juce::int64) f["seed"];
+            break;
+        case kLaneClear:
+            p.rhythm = MH_SEQ_RHYTHM_STEPS;
+            p.cells  = 0;
+            std::fill(std::begin(p.cell_velocity), std::end(p.cell_velocity), 0);
+            break;
+        case kLaneSteps:
+            p.steps = (int) num("steps", p.steps);
+            p.rate  = num("rate", p.rate);
+            break;
+        case kLaneNote:
+            p.pitch = MH_SEQ_PITCH_FIXED;
+            p.note  = (int) num("note", p.note);
+            break;
+        case kLaneScale:
+        {
+            p.pitch = MH_SEQ_PITCH_SCALE;
+            const int sc = project::scaleNames().indexOf(f["scale"].toString());
+            if (sc >= 0) p.scale = sc;
+            p.root    = (int) num("root", p.root);
+            p.octaves = (int) num("octaves", p.octaves);
+            break;
+        }
+        case kLaneRename:
+            s->names[(size_t) lane] = f["name"].toString().trim();
+            break;
+        case kLaneDelete:
+            s->lanes.erase(s->lanes.begin() + lane);
+            s->names.erase(s->names.begin() + lane);
+            if (grid_cursor_.id == id)
+                grid_cursor_.lane = std::min(grid_cursor_.lane, (int) s->lanes.size() - 1);
+            break;
+        default:
+            return false;
+    }
+    for (auto& l : s->lanes) { l.channel = s->channel; project::clampSequencerParams(l); }
+    if (grid_cursor_.id == id && grid_cursor_.lane < (int) s->lanes.size())
+        grid_cursor_.step = std::min(grid_cursor_.step, s->lanes[(size_t) grid_cursor_.lane].steps - 1);
+    FlagOff no_adopt(adopting_);
+    rebuildLayout();
+    repaint();
+    return true;
+}
+
+void CanvasComponent::openStepEditor(const juce::String& id, int lane, int step)
+{
+    const int i = indexOf(id);
+    if (i < 0) return;
+    grid_cursor_ = { id, lane, step, true };
+    auto close = [sp = SafePointer<CanvasComponent>(this)] {
+        // Not from inside the editor's own callback.
+        juce::MessageManager::callAsync([sp] {
+            if (sp == nullptr) return;
+            sp->step_editor_.reset();
+            sp->grabKeyboardFocus();
+            sp->repaint();
+        });
+    };
+    auto apply = [this, id, lane, step](const juce::String& note, const juce::String& vel) {
+        if (!parseNote(note)) return juce::String("note");
+        auto* o = new juce::DynamicObject();
+        o->setProperty("note", note);
+        o->setProperty("velocity", vel);
+        return applyLaneItem(id, lane, kLaneSetNote, juce::var(o), step) ? juce::String()
+                                                                         : juce::String("velocity");
+    };
+    step_editor_ = std::make_unique<StepEditor>(noteName(gridCellNote(id, lane, step)),
+                                                 gridCellOn(id, lane, step)
+                                                     ? gridCellVelocity(id, lane, step) : 100,
+                                                 apply, close);
+    addAndMakeVisible(*step_editor_);
+    step_editor_at_ = { id, lane, step };
+    placeStepEditor();
+    step_editor_->focus();
+    repaint();
+}
+
+void CanvasComponent::placeStepEditor()
+{
+    if (step_editor_ == nullptr) return;
+    const int i = indexOf(step_editor_at_.id);
+    if (i < 0) { step_editor_->setVisible(false); return; }
+    const auto cell = gridCell(nodes_[(size_t) i], step_editor_at_.lane, step_editor_at_.step);
+    const auto at = cell.getBottomLeft().transformedBy(viewTransform()).toInt();
+    auto r = juce::Rectangle<int>(at.x, at.y + 2, 172, 30);
+    if (!getLocalBounds().isEmpty()) r = r.constrainedWithin(getLocalBounds());
+    step_editor_->setBounds(r);
+    step_editor_->setVisible(true);
+}
+
+bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
+{
+    if (selection_.size() != 1 || kindOf(selection_[0]) != "step_sequencer") return false;
+    const auto id = selection_[0];
+    auto* s = stepSpec(id);
+    if (s == nullptr) return false;
+    auto& c = grid_cursor_;
+    if (!c.active || c.id != id)
+    {
+        if (key != juce::KeyPress::returnKey) return false;
+        c = { id, 0, 0, true };
+    }
+    else if (key == juce::KeyPress::escapeKey) c.active = false;
+    else if (key.getModifiers().isCommandDown()) return false;   // undo, save, ...
+    else
+    {
+        const int lanes = (int) s->lanes.size();
+        c.lane = juce::jlimit(0, lanes - 1, c.lane);
+        const int steps = s->lanes[(size_t) c.lane].steps;
+        const bool alt = key.getModifiers().isAltDown();
+        const bool shift = key.getModifiers().isShiftDown();
+        auto letter = [&](char ch) {
+            return juce::CharacterFunctions::toUpperCase((juce::juce_wchar) key.getKeyCode()) == ch;
+        };
+        auto pitchClassKey = [&]() {
+            static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A-G
+            for (char ch = 'A'; ch <= 'G'; ++ch)
+                if (letter(ch) && !shift && !alt) return base[ch - 'A'];
+            return -1;
+        };
+        auto digit = [&]() {
+            const int k = key.getKeyCode();
+            return k >= '0' && k <= '9' && !shift && !alt ? k - '0' : -1;
+        };
+        if (shift && key.isKeyCode(juce::KeyPress::upKey))
+            setGridNote(id, c.lane, c.step, gridCellNote(id, c.lane, c.step) + 1);
+        else if (shift && key.isKeyCode(juce::KeyPress::downKey))
+            setGridNote(id, c.lane, c.step, gridCellNote(id, c.lane, c.step) - 1);
+        else if (shift && key.isKeyCode(juce::KeyPress::rightKey))
+            setGridVelocity(id, c.lane, c.step, gridCellVelocity(id, c.lane, c.step) + 8);
+        else if (shift && key.isKeyCode(juce::KeyPress::leftKey))
+            setGridVelocity(id, c.lane, c.step, gridCellVelocity(id, c.lane, c.step) - 8);
+        else if (const int pc = pitchClassKey(); pc >= 0 || digit() >= 0)
+        {
+            // A-G set the pitch in the note's octave, 0-9 the octave; an
+            // off step turns on. One undo step.
+            const int cur = gridCellNote(id, c.lane, c.step);
+            const int note = pc >= 0 ? cur / 12 * 12 + pc : (digit() + 1) * 12 + cur % 12;
+            UndoGroup group(*this);
+            setGridCell(id, c.lane, c.step, true);
+            setGridNote(id, c.lane, c.step, note);
+        }
+        else if (key.isKeyCode(juce::KeyPress::leftKey))  c.step = (c.step + steps - 1) % steps;
+        else if (key.isKeyCode(juce::KeyPress::rightKey)) c.step = (c.step + 1) % steps;
+        else if (key.isKeyCode(juce::KeyPress::upKey))    c.lane = std::max(0, c.lane - 1);
+        else if (key.isKeyCode(juce::KeyPress::downKey))  c.lane = std::min(lanes - 1, c.lane + 1);
+        else if (key == juce::KeyPress::spaceKey)
+            setGridCell(id, c.lane, c.step, !gridCellOn(id, c.lane, c.step));
+        else if (letter('N')) runLaneMenuItem(id, c.lane, kLaneSetNote, {}, c.step);
+        else if (letter('M')) toggleLaneFlag(id, c.lane, false);
+        else if (letter('S')) toggleLaneFlag(id, c.lane, true);
+        else if (letter('L'))
+        {
+            if (auto it = proxies_.find(id); it != proxies_.end())
+                showLaneMenu(id, c.lane, it->second->getScreenBounds().getCentre(), c.step);
+        }
+        else if (key == juce::KeyPress::returnKey) openStepEditor(id, c.lane, c.step);
+        else if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
+            setGridCell(id, c.lane, c.step, false);
+        else return false;
+        if (c.lane < (int) s->lanes.size())
+            c.step = std::min(c.step, s->lanes[(size_t) c.lane].steps - 1);
+    }
+    syncProxies();
+    if (auto it = proxies_.find(id); it != proxies_.end())
+        if (auto* h = it->second->getAccessibilityHandler())
+            h->notifyAccessibilityEvent(juce::AccessibilityEvent::valueChanged);
+    repaint();
+    return true;
+}
+
+juce::String CanvasComponent::gridCursorText() const
+{
+    const auto* s = stepSpec(grid_cursor_.id);
+    if (!grid_cursor_.active || s == nullptr || grid_cursor_.lane >= (int) s->lanes.size())
+        return {};
+    const int k = grid_cursor_.lane, j = grid_cursor_.step;
+    const auto name = s->names[(size_t) k].isNotEmpty() ? s->names[(size_t) k]
+                                                        : "lane " + juce::String(k + 1);
+    const auto& p = s->lanes[(size_t) k];
+    const auto st = project::sequencerStep(p, gridPassStart(p) + j);
+    juce::String text = name + ", step " + juce::String(j + 1) + ", "
+         + (st.on ? "on, velocity " + juce::String(st.velocity) : juce::String("off"));
+    if (st.on) text << ", note " << noteName(st.note);
+    if (p.mute) text << ", lane muted";
+    else if (p.solo) text << ", lane soloed";
+    else if (laneSilenced(*s, k)) text << ", lane silenced by solo";
+    return text;
 }
 
 } // namespace minihost_desktop

@@ -246,6 +246,10 @@ public:
     // queue is full.
     bool updateSequencer(const juce::String& id,
                          const project::SequencerParams& params);
+    // The same for a step_sequencer's lanes; a changed lane count is an
+    // update too. Every lane's channel must already be the node's.
+    bool updateStepSequencer(const juce::String& id,
+                             const std::vector<project::SequencerParams>& lanes);
 
     // Test hook: drain pending commands synchronously, applying them
     // to the live engine's plugins. The real audio callback drains
@@ -430,16 +434,22 @@ private:
         std::vector<MH_MidiEvent>  merged;
         std::array<uint16_t, 16 * 128> held{};
     };
+    // A `sequencer` is one lane; a `step_sequencer` up to kMaxLanes.
+    using SequencerLanes = std::array<project::SequencerParams,
+                                      project::StepSequencerNodeSpec::kMaxLanes>;
     struct SequencerPlay : TransportMidi {
-        project::SequencerParams params;
-        bool                     changed = false;  // release before next chunk
+        SequencerLanes lanes;
+        int            num_lanes = 1;
+        bool           changed = false;  // release before next chunk
     };
     struct SequencerUpdate {
-        int                      index = -1;
-        project::SequencerParams params;
+        int            index = -1;       // into seq_midi_
+        SequencerLanes lanes;
+        int            num_lanes = 1;
     };
     std::vector<TransportMidi>                     file_midi_;
     std::vector<SequencerPlay>                     seq_midi_;
+    std::vector<MH_NodeId>                         seq_node_ids_;  // per seq_midi_
     RtParamQueue<64, SequencerUpdate>              seq_queue_;
     bool                                           was_playing_ = false;  // audio thread
     double                                         last_bpm_    = 0.0;    // audio thread

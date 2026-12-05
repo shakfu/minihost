@@ -116,12 +116,13 @@ def au(name: str, ident: str, category: str = "Effects") -> dict:
 
 
 def project(nodes: dict, edges: list, cols: dict, **top) -> dict:
-    """nodes: id -> node fields; edges: (src, dst[, port]) or (src, dst, 'midi');
+    """nodes: id -> node fields; edges: (src, dst[, port]) or (src, dst[, port], 'midi');
     cols: id -> (column, row) for the canvas layout."""
     out_edges = []
     for e in edges:
-        if len(e) == 3 and e[2] == "midi":
-            out_edges.append({"src": e[0], "dst": e[1], "kind": "midi"})
+        if e[-1] == "midi":
+            port = {"dst_port": e[2]} if len(e) == 4 else {}
+            out_edges.append({"src": e[0], "dst": e[1], "kind": "midi", **port})
         else:
             out_edges.append({"src": e[0], "dst": e[1], "dst_port": e[2] if len(e) == 3 else 0})
     return {
@@ -148,8 +149,20 @@ def out(name: str, ch: int = 2) -> dict:
 
 
 def seq(**params) -> dict:
-    """A generative sequencer node; see the desktop app's sequencer.h."""
+    """A generative sequencer node; see libminihost's minihost_sequencer.h."""
     return {"kind": "sequencer", **params}
+
+
+def bass_program(path: Path) -> None:
+    """A program change to GM 39 (Synth Bass 1) on channel 1, at tick 0."""
+    mf = minihost.MidiFile()
+    mf.add_program_change(0, 0, 0, 38)
+    mf.save(str(path))
+
+
+def lane(name: str, **params) -> dict:
+    """One lane of a step_sequencer node; fields as a sequencer's."""
+    return {"name": name, "steps": 16, "rate": 0.25, "gate": 0.3, **params}
 
 
 SPK = {"kind": "device_output", "channels": 2}
@@ -304,6 +317,60 @@ def examples() -> dict[str, dict]:
             bpm=96.0, duration_seconds=10.0,
         )
 
+        # A drum kit and a bass line as two step_sequencer nodes into the
+        # GM synth: channel 10 is drums, channel 1 bass after its program change.
+        ex["14_step_sequencer"] = project(
+            {
+                "drums": {
+                    "kind": "step_sequencer",
+                    "channel": 10,
+                    "lanes": [
+                        lane("kick", rhythm="euclidean", hits=4, pitch="fixed", note=36,
+                             velocity_min=100, velocity_max=120),
+                        lane("snare", rhythm="steps", cells="....x.......x..x",
+                             cell_velocity=[0, 0, 0, 0, 115, 0, 0, 0, 0, 0, 0, 0, 115,
+                                            0, 0, 60],
+                             pitch="fixed", note=38),
+                        lane("hat", rhythm="euclidean", hits=11, pitch="fixed", note=42,
+                             velocity_min=40, velocity_max=90, seed=5),
+                        lane("tom", steps=12, rate=1 / 3, rhythm="euclidean", hits=3,
+                             rotate=2, pitch="fixed", note=45),
+                    ],
+                },
+                "bass": {
+                    "kind": "step_sequencer",
+                    "channel": 1,
+                    "lanes": [
+                        lane("bass", rhythm="steps", cells="x..x..x...x.x..x",
+                             gate=0.6, pitch="steps",
+                             cell_note=[36, 0, 0, 36, 0, 0, 39, 0, 0, 0, 43, 0, 41,
+                                        0, 0, 34],
+                             velocity_min=95, velocity_max=110),
+                    ],
+                },
+                "bass_program": {"kind": "midi_input", "source": "audio/bass_program.mid"},
+                "midi": {"kind": "midi_merge", "num_inputs": 3},
+                "gm": au("DLSMusicDevice", "aumu,dls ,appl", "Synths"),
+                "left": {"kind": "pick_channel", "in_channels": 4, "channel_index": 0},
+                "right": {"kind": "pick_channel", "in_channels": 4, "channel_index": 1},
+                "stereo": {"kind": "merge_channels", "out_channels": 2},
+                "out": out("14_step_sequencer"),
+                "speakers": SPK,
+            },
+            [("drums", "midi", 0, "midi"), ("bass", "midi", 1, "midi"),
+             ("bass_program", "midi", 2, "midi"), ("midi", "gm", "midi"),
+             ("gm", "left"), ("gm", "right"), ("left", "stereo", 0), ("right", "stereo", 1), ("stereo", "out"),
+             ("stereo", "speakers")],
+            {"bass_program": (2, 2), "midi": (3, 0), "gm": (3, 1), "left": (4, 0),
+             "right": (4, 1), "stereo": (5, 0), "out": (6, 0), "speakers": (6, 1)},
+            bpm=112.0, duration_seconds=12.0,
+        )
+        # Visual nodes are larger than a layout cell.
+        doc = ex["14_step_sequencer"]
+        doc["layout"]["drums"] = {"x": 60, "y": 60, "w": 540, "h": 177}
+        doc["layout"]["bass"] = {"x": 60, "y": 260, "w": 540, "h": 93}
+        doc["layout"]["bass_program"] = {"x": 450, "y": 380}
+
     if DEXED.exists():
         ex["13_sequencer_dexed"] = project(
             {
@@ -343,6 +410,7 @@ def main(dest: Path) -> None:
     audio_io.write_audio(str(dest / "audio/stereo_id.wav"), stereo_id(), SR, bit_depth=24)
     audio_io.write_audio(str(dest / "audio/sweep_44k.wav"), tone_44k(), 44100, bit_depth=24)
     melody(dest / "audio/melody.mid")
+    bass_program(dest / "audio/bass_program.mid")
     for name, doc in examples().items():
         (dest / f"{name}.json").write_text(json.dumps(doc, indent=2) + "\n")
         print(f"wrote {name}.json")

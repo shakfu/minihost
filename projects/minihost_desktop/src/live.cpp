@@ -449,12 +449,24 @@ bool LiveEngine::start(const project::ProjectDocument& doc,
         f.events.reserve(MH_GRAPH_MIDI_OUTPUT_CAPACITY);
         f.merged.reserve(MH_GRAPH_MIDI_OUTPUT_CAPACITY + 256);
     }
-    seq_midi_.assign(compiled_->sequencer_node_ids.size(), SequencerPlay{});
-    for (size_t i = 0; i < seq_midi_.size(); ++i)
+    // Sequencers first, then step sequencers; seq_node_ids_ matches.
+    const auto& doc_seqs  = compiled_->doc.sequencers;
+    const auto& doc_steps = compiled_->doc.step_sequencers;
+    seq_midi_.assign(doc_seqs.size() + doc_steps.size(), SequencerPlay{});
+    seq_node_ids_ = compiled_->sequencer_node_ids;
+    seq_node_ids_.insert(seq_node_ids_.end(),
+                         compiled_->step_sequencer_node_ids.begin(),
+                         compiled_->step_sequencer_node_ids.end());
+    for (size_t i = 0; i < doc_seqs.size(); ++i)
+        seq_midi_[i].lanes[0] = doc_seqs[i].params;
+    for (size_t i = 0; i < doc_steps.size(); ++i)
     {
-        seq_midi_[i].params = compiled_->doc.sequencers[i].params;
-        seq_midi_[i].events.reserve(MH_GRAPH_MIDI_OUTPUT_CAPACITY);
+        auto& sq = seq_midi_[doc_seqs.size() + i];
+        sq.num_lanes = (int) doc_steps[i].lanes.size();
+        std::copy(doc_steps[i].lanes.begin(), doc_steps[i].lanes.end(), sq.lanes.begin());
     }
+    for (auto& sq : seq_midi_)
+        sq.events.reserve(MH_GRAPH_MIDI_OUTPUT_CAPACITY);
     SequencerUpdate stale;
     while (seq_queue_.pop(stale)) {}   // edits for a previous project
     // Parameter writes are positional: one queued for the previous project
@@ -536,8 +548,34 @@ bool LiveEngine::updateSequencer(const juce::String& id,
     {
         if (seqs[i].id != id) continue;
         if (seqs[i].params == params) return true;   // e.g. a node drag
-        if (!seq_queue_.push({ (int) i, params })) return false;
+        SequencerUpdate u;
+        u.index     = (int) i;
+        u.lanes[0]  = params;
+        u.num_lanes = 1;
+        if (!seq_queue_.push(u)) return false;
         seqs[i].params = params;   // message-thread copy; audio has its own
+        return true;
+    }
+    return false;
+}
+
+bool LiveEngine::updateStepSequencer(const juce::String& id,
+                                     const std::vector<project::SequencerParams>& lanes)
+{
+    if (compiled_ == nullptr || lanes.empty()
+        || lanes.size() > (size_t) project::StepSequencerNodeSpec::kMaxLanes)
+        return false;
+    auto& steps = compiled_->doc.step_sequencers;
+    for (size_t i = 0; i < steps.size(); ++i)
+    {
+        if (steps[i].id != id) continue;
+        if (steps[i].lanes == lanes) return true;
+        SequencerUpdate u;
+        u.index     = (int) (compiled_->doc.sequencers.size() + i);
+        u.num_lanes = (int) lanes.size();
+        std::copy(lanes.begin(), lanes.end(), u.lanes.begin());
+        if (!seq_queue_.push(u)) return false;
+        steps[i].lanes = lanes;
         return true;
     }
     return false;
@@ -1010,8 +1048,10 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
             while (seq_queue_.pop(u))
                 if (u.index >= 0 && u.index < (int) seq_midi_.size())
                 {
-                    seq_midi_[(size_t) u.index].params  = u.params;
-                    seq_midi_[(size_t) u.index].changed = true;
+                    auto& sq = seq_midi_[(size_t) u.index];
+                    sq.lanes     = u.lanes;
+                    sq.num_lanes = u.num_lanes;
+                    sq.changed   = true;
                 }
             const double sr = (double) compiled_->doc.sample_rate;
             const bool tempo_moved = last_bpm_ != 0.0 && chunk_bpm != last_bpm_;
@@ -1020,14 +1060,14 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
                 auto& sq = seq_midi_[q];
                 const bool release = stopped_now || (play && (sq.changed || tempo_moved));
                 if (play || stopped_now) sq.changed = false;
-                const auto& params = sq.params;
                 collectTransportMidi(sq.events, sq.held,
                     [&](long long s0, long long s1, auto&& emit) {
-                        project::sequencerEvents(params, sr, chunk_bpm, s0, s1, emit);
+                        project::sequencerLanesEvents(sq.lanes.data(), sq.num_lanes,
+                                                      sr, chunk_bpm, s0, s1, emit);
                     },
                     chunk_pos, n, play, release, loop_on, loop_s, loop_e);
                 if (!sq.events.empty())
-                    mh_graph_set_midi_input_events(graph, compiled_->sequencer_node_ids[q],
+                    mh_graph_set_midi_input_events(graph, seq_node_ids_[q],
                                                    sq.events.data(),
                                                    (int) sq.events.size());
             }
