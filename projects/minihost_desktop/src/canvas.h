@@ -40,6 +40,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -165,6 +166,11 @@ public:
     // ----- view ----- //
     // Zoom so every node is visible (at most 100%) and centre the graph.
     void fitToView();
+
+    // A note played on the MIDI input while the grid has the keyboard. It
+    // fills the open step editor's note; else it sets the selected steps,
+    // or the cursor's step and moves the cursor on. False if ignored.
+    bool gridNoteIn(int note, int velocity);
     // Multiply the zoom by `factor`, keeping `anchor` (component
     // coordinates) fixed. Zoom stays within [kMinZoom, kMaxZoom].
     void zoomBy(float factor, juce::Point<float> anchor);
@@ -659,8 +665,9 @@ private:
     // cell sets its note (up/down) or velocity (left/right). Returns false
     // when `p` is not on a cell or row the grid handles (the header and
     // labels move the node; Shift elsewhere extends the selection).
+    // Cmd+click toggles a step in the selection; Cmd+drag selects a range.
     bool gridMouseDown(int node_index, juce::Point<float> p, bool popup,
-                       juce::Point<int> screen_pos, bool shift = false);
+                       juce::Point<int> screen_pos, bool shift = false, bool cmd = false);
     void gridMouseDrag(juce::Point<float> p);
     void gridMouseUp();
     // Edits. Each records one undo step, except inside a gesture, which
@@ -691,26 +698,37 @@ private:
                          const juce::var& fields = {}, int step = -1);
     bool applyLaneItem(const juce::String& id, int lane, int chosen,
                        const juce::var& fields, int step = -1);
-    // Note and velocity fields under a step; Return applies, Escape cancels.
+    // Note and velocity fields under a step, or under the selection if the
+    // step is in it; Return applies, Escape cancels.
     void openStepEditor(const juce::String& id, int lane, int step);
     // Keyboard: Return on a selected step_sequencer enters its grid, and
-    // in it opens the step editor; arrows move the cell cursor, Space
-    // toggles, Shift+Left/Right set velocity, Shift+Up/Down the note, A-G
-    // and 0-9 type a note, N opens the step editor, M mutes and S solos
-    // the lane, L opens the lane menu, Escape leaves.
+    // in it opens the step editor; arrows move the cell cursor, Shift+arrows
+    // select, Space toggles, Alt+Left/Right set velocity, Alt+Up/Down the
+    // note, A-G and 0-9 type a note, N opens the step editor, M mutes and S
+    // solos the lane, L opens the lane menu, Escape drops the selection,
+    // then leaves. Edits apply to every selected step.
     bool gridKeyPressed(const juce::KeyPress& key);
     juce::String gridCursorText() const;
     struct GridCursor { juce::String id; int lane = 0; int step = 0; bool active = false; };
     GridCursor grid_cursor_;
+    // Selected steps of grid_cursor_.id as (lane, step). Edits apply to all
+    // of them; empty means the cursor's step alone.
+    using GridStep = std::pair<int, int>;
+    std::set<GridStep> grid_sel_, grid_sel_base_;   // base: kept while Cmd+dragging
+    GridStep grid_anchor_ { 0, 0 };
+    // Lanes a.first-b.first by steps min-max, each within its lane's length.
+    std::set<GridStep> gridRange(const juce::String& id, GridStep a, GridStep b) const;
+    std::vector<GridStep> gridTargets() const;   // the selection, else the cursor's step
     struct GridGesture {
         // Pending: a click or an erase; Adjust: Shift held, axis not yet chosen.
-        enum class Mode { Pending, Paint, Adjust, Velocity, Pitch };
+        enum class Mode { Pending, Paint, Adjust, Velocity, Pitch, Select };
         juce::String       id;
         int                lane = -1, last_step = -1, start_step = -1;
         Mode               mode = Mode::Pending;
         bool               paint_on = true;
         bool               recorded = false;
-        int                note_start = 0, vel_start = 0;
+        struct Start { int lane, step, note, velocity; };
+        std::vector<Start> starts;   // Adjust: every step it moves, as it was
         juce::Point<float> start;
     };
     GridGesture grid_drag_;

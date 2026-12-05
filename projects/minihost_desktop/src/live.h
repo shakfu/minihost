@@ -226,6 +226,16 @@ public:
     juce::String midiInputDevice() const noexcept
     { return midi_input_port_name_; }
 
+    // Note-ons from the MIDI input port, for entering steps in the grid.
+    // Message thread; false when none is waiting. Filled whether or not
+    // Live runs; when it does, the notes also reach the graph as before.
+    bool popNoteEntry(int& note, int& velocity);
+
+    // libremidi's callback for the open input port (MIDI thread). Public
+    // so --note-entry-selftest can feed it bytes.
+    static void midiCallback(const unsigned char* data, size_t len,
+                             void* user_data);
+
     // Plays an audio file straight to the device, bypassing the graph.
     // Mixes with live output if the engine is running. Decoded with the
     // same reader as project inputs; resampled to the device rate.
@@ -405,8 +415,6 @@ private:
     // Receives from the libremidi MIDI thread (via mh_midi_in_open),
     // drained by the audio thread. Backed by a small lock-free ring;
     // overflow drops new events.
-    static void midiCallback(const unsigned char* data, size_t len,
-                             void* user_data);
     void pushIncomingMidi(const unsigned char* data, size_t len);
 
     struct MidiSlot {
@@ -417,6 +425,12 @@ private:
     std::array<MidiSlot, kMidiRingCapacity>        midi_ring_{};
     std::atomic<std::size_t>                       midi_head_{ 0 };
     std::atomic<std::size_t>                       midi_tail_{ 0 };
+    // Note-ons for popNoteEntry: MIDI thread in, message thread out.
+    struct NoteEntry { int note, velocity; };
+    static constexpr std::size_t kNoteEntryCapacity = 64;
+    std::array<NoteEntry, kNoteEntryCapacity>      note_entry_ring_{};
+    std::atomic<std::size_t>                       note_entry_head_{ 0 };
+    std::atomic<std::size_t>                       note_entry_tail_{ 0 };
 
     // MIDI drained once per device callback, offsets placed by arrival
     // time across the whole callback; midi_chunk_ holds one render chunk's

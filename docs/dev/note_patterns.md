@@ -122,6 +122,8 @@ one cell per step, drawn from `mh_sequencer_step`.
 | Right-click a lane | Euclidean..., Random..., Re-roll Seed, Clear, Steps and Rate..., Fixed Note..., Scale Pitch..., Rename..., Add Lane, Delete Lane |
 | Click "+" under the lanes | Add a lane at C3, copying the last lane's steps and rate |
 | Return on a step, or right-click it, Edit Step... | An editor under the step: note (`Eb2` or `39`, C2 = 36) and velocity (1-127). Tab moves, Return applies both as one undo step and turns the step on, Escape cancels. Invalid input marks the field and stays open |
+| Play a note on the MIDI input | Sets the cursor's step (note and velocity played) and moves the cursor on; or sets the selected steps; or fills the open step editor's note |
+| Cmd+click a cell, Cmd+drag across cells | Toggle a step in the selection; select lanes by steps |
 | Click M or S in a lane label | Mute or solo the lane |
 | Drag the header or a lane label | Move the node, as today |
 
@@ -139,6 +141,17 @@ one cell per step, drawn from `mh_sequencer_step`.
   chosen over pages: every step stays visible at a readable size.
 - While a Shift+drag runs, the value shows above the cell.
 - Shift+drag picks note or velocity by its first 3 pixels and keeps it.
+- MIDI note entry: `LiveEngine`'s input callback copies note-ons to a
+  second lock-free ring, which `MainWindow` drains at 60 Hz into
+  `CanvasComponent::gridNoteIn`. A step holds one note, so a chord
+  enters its notes on consecutive steps. Rests: move the cursor with
+  the arrows.
+- A selection holds steps of one node, as (lane, step). Every edit
+  (keys, Shift+drag on a selected step, the step editor) applies to all
+  of them as one undo step; without a selection it applies to the
+  cursor's step. The step editor shows a value its steps share, else an
+  empty "mixed" field that keeps each step's value. A plain click or
+  arrow drops the selection; Escape drops it, then leaves the grid.
 - Earlier layouts, removed (2026-12-05): bar height as velocity with
   note numbers at 8 pixels (illegible); a shared velocity strip under
   the lanes (read as one velocity per column); bar height as pitch
@@ -148,9 +161,9 @@ one cell per step, drawn from `mh_sequencer_step`.
 - Euclidean... and Steps and rate... open a small popup at the lane.
 - Undo: one step per click, drag or menu action.
 - Keyboard: Return on the selected node, or a click on a cell, enters its
-  grid; arrows move a cell cursor, Return opens the step editor, Space
-  toggles, Delete clears,
-  Shift+Up/Down change the note by a semitone and Shift+Left/Right the
+  grid; arrows move a cell cursor, Shift+arrows select a range, Return
+  opens the step editor, Space toggles, Delete clears,
+  Alt+Up/Down change the note by a semitone and Alt+Left/Right the
   velocity by 8, A-G and 0-9 set the note, N opens the step editor, M mutes and S
   solos the lane, L opens the lane menu, Escape leaves. Arrows nudge the
   node only outside the grid. A screen reader reads the node's
@@ -179,7 +192,7 @@ not worth the state. Lane, name and channel edits do not restart Live
 3. Done: node body: rows, playhead, click and paint, velocity drag, lane
    menu, undo, keyboard. Tested through `--canvas-script`
    (`tests/test_desktop_step_grid.py`; ops `grid` and `lane_menu`).
-4. Done: note and velocity per cell (Shift+drag, typed notes, Shift+arrows).
+4. Done: note and velocity per cell (Shift+drag, typed notes, Alt+arrows).
 5. Done: `examples/projects/14_step_sequencer.json` replaces the
    five-sequencer demo: two nodes (drums on channel 10, bass on 1) into
    DLSMusicDevice. Its desktop and Python renders are identical.

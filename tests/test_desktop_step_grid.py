@@ -7,9 +7,10 @@ canvas draws. See docs/dev/note_patterns.md (Editing in the node body).
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
-from desktop_helpers import skip_if_no_desktop
+from desktop_helpers import DESKTOP_BIN, skip_if_no_desktop
 from test_desktop_canvas import _project, _script
 
 pytestmark = skip_if_no_desktop
@@ -272,7 +273,7 @@ def test_keyboard_edits_cells_without_moving_the_node(tmp_path):
             {"op": "key", "key": "spacebar"},
             {"op": "grid", "id": "seq"},
             {"op": "key", "key": "cursor right"},
-            {"op": "key", "key": "shift + cursor right"},
+            {"op": "key", "key": "alt + cursor right"},
             {"op": "grid", "id": "seq"},
             {"op": "key", "key": "escape"},
             {"op": "bounds"},
@@ -302,7 +303,7 @@ def test_shift_drag_on_an_off_cell_does_not_edit(tmp_path):
     assert hat["cells"] == HAT["cells"] and hat["pitch"] == "fixed"
 
 
-def test_shift_arrows_set_the_note_of_a_scale_lane(tmp_path):
+def test_alt_arrows_set_the_note_of_a_scale_lane(tmp_path):
     bass = {
         "name": "bass",
         "steps": 8,
@@ -321,8 +322,8 @@ def test_shift_arrows_set_the_note_of_a_scale_lane(tmp_path):
         [
             {"op": "select", "ids": ["seq"]},
             {"op": "key", "key": "return"},
-            {"op": "key", "key": "shift + cursor up"},
-            {"op": "key", "key": "shift + cursor up"},
+            {"op": "key", "key": "alt + cursor up"},
+            {"op": "key", "key": "alt + cursor up"},
             {"op": "grid", "id": "seq"},
         ],
     )
@@ -728,3 +729,211 @@ def test_a_drag_erases_across_a_row_break(tmp_path):
     drag = {"op": "drag", "from": _centre(lead[14]), "to": _centre(lead[18])}
     g2, _ = _grid(tmp_path, proj, [drag])
     assert _cells(g2["on"][1]) == "x" * 14 + "." * 5 + "x" * 21
+
+
+def _sel(g):
+    return sorted(tuple(x) for x in g["selected"])
+
+
+def test_shift_arrows_select_a_range_and_escape_clears_it(tmp_path):
+    proj = _proj(tmp_path)
+    keys = ["shift + cursor right"] * 3 + ["shift + cursor down"]
+    results, _ = _script(
+        tmp_path,
+        proj,
+        [
+            *_grid_keys(*keys),
+            {"op": "grid", "id": "seq"},
+            {"op": "key", "key": "escape"},
+            {"op": "grid", "id": "seq"},
+            {"op": "key", "key": "escape"},
+            {"op": "grid", "id": "seq"},
+        ],
+    )
+    g, cleared, left = results[-5], results[-3], results[-1]
+    assert _sel(g) == [(k, j) for k in (0, 1) for j in range(4)]
+    assert g["cursor"].startswith("hat, step 4") and "8 steps selected" in g["cursor"]
+    assert _sel(cleared) == [] and cleared["cursor"]  # still in the grid
+    assert left["cursor"] == ""  # second Escape leaves it
+
+
+def test_cmd_click_and_drag_select_steps(tmp_path):
+    proj = _proj(tmp_path)
+    g, _ = _grid(tmp_path, proj)
+    c = g["cells"]
+    ops = [
+        {
+            "op": "click",
+            "x": _centre(c[0][0])[0],
+            "y": _centre(c[0][0])[1],
+            "cmd": True,
+        },
+        {"op": "drag", "from": _centre(c[0][4]), "to": _centre(c[1][6]), "cmd": True},
+        {"op": "grid", "id": "seq"},
+        {
+            "op": "click",
+            "x": _centre(c[1][5])[0],
+            "y": _centre(c[1][5])[1],
+            "cmd": True,
+        },
+        {"op": "grid", "id": "seq"},
+        {"op": "click", "x": _centre(c[1][9])[0], "y": _centre(c[1][9])[1]},
+        {"op": "grid", "id": "seq"},
+    ]
+    results, saved = _script(tmp_path, proj, ops)
+    rect = [(k, j) for k in (0, 1) for j in (4, 5, 6)]
+    assert _sel(results[2]) == sorted([(0, 0), *rect])
+    assert _sel(results[4]) == sorted([(0, 0), *(r for r in rect if r != (1, 5))])
+    assert _sel(results[6]) == []  # a plain click drops it
+    # Selecting edits nothing.
+    lanes = _lanes(_script(tmp_path, proj, ops[:5])[1])
+    assert lanes == _lanes(_script(tmp_path, proj, [])[1])
+
+
+def test_editor_sets_every_selected_step_and_leaves_mixed_fields(tmp_path):
+    proj = _proj(tmp_path)
+    g0, _ = _grid(tmp_path, proj)
+    # Hat steps 2-7: 3, 7 on (F#2, differing velocities), the rest off.
+    ops = [
+        *_grid_keys(
+            "cursor down", "cursor right", *["shift + cursor right"] * 5, "return"
+        ),
+        {"op": "step_editor"},
+        {"op": "step_editor", "note": "", "velocity": "90"},
+        {"op": "grid", "id": "seq"},
+    ]
+    results, saved = _script(tmp_path, proj, ops)
+    opened, g = results[-3], results[-1]
+    assert opened["note"] == "F#2"  # every step in the range plays F#2
+    assert opened["velocity"] == ""  # they differ: "mixed"
+    assert all(g["on"][1][j] and g["velocity"][1][j] == 90 for j in range(1, 7))
+    assert g["notes"][1][1:7] == [42] * 6  # the blank note field kept each note
+    assert g["on"][1][0] == g0["on"][1][0] and g["velocity"][0] == g0["velocity"][0]
+    # One undo for all six.
+    _, saved = _script(tmp_path, proj, [*ops[:-1], {"op": "undo"}])
+    assert _lanes(saved)[1] == _lanes(_script(tmp_path, proj, [])[1])[1]
+
+
+def test_keys_apply_to_the_selection_as_one_undo_step(tmp_path):
+    proj = _proj(tmp_path, BASS)
+    g0, _ = _grid(tmp_path, proj)
+    select = ["shift + cursor right"] * 7  # all 8 steps
+    results, _ = _script(
+        tmp_path,
+        proj,
+        [
+            *_grid_keys(*select, "alt + cursor up", "alt + cursor up"),
+            {"op": "grid", "id": "seq"},
+            {"op": "key", "key": "spacebar"},  # some off: all on
+            {"op": "grid", "id": "seq"},
+            {"op": "key", "key": "spacebar"},  # all on: all off
+            {"op": "grid", "id": "seq"},
+            {"op": "undo"},
+            {"op": "grid", "id": "seq"},
+        ],
+    )
+    up, all_on, all_off, undone = results[-7], results[-5], results[-3], results[-1]
+    assert up["notes"][0] == [n + 2 for n in g0["notes"][0]]
+    assert up["on"][0] == g0["on"][0]  # Alt+arrows change values, not on/off
+    assert all(all_on["on"][0]) and not any(all_off["on"][0])
+    assert undone["on"][0] == all_on["on"][0]
+
+
+def test_shift_drag_moves_every_selected_note(tmp_path):
+    proj = _proj(tmp_path, BASS)
+    g0, _ = _grid(tmp_path, proj)
+    c = g0["cells"][0]
+    on = [j for j in range(8) if g0["on"][0][j]]  # 0, 4, 6
+    ops = [
+        {"op": "drag", "from": _centre(c[0]), "to": _centre(c[6]), "cmd": True},
+        _shift_drag(c[4], 1, -8),  # up 2 semitones, from a selected step
+    ]
+    g, _ = _grid(tmp_path, proj, ops)
+    for j in range(8):
+        want = g0["notes"][0][j] + (2 if j in on else 0)
+        assert g["notes"][0][j] == want, j
+    assert g["on"][0] == g0["on"][0]
+
+
+def _note(n, v=100):
+    return {"op": "midi_note", "note": n, "velocity": v}
+
+
+def test_midi_notes_fill_steps_and_advance_the_cursor(tmp_path):
+    proj = _proj(tmp_path)
+    ops = [
+        *_grid_keys("cursor down"),  # hat, step 1
+        _note(40, 90),
+        _note(43, 70),
+        _note(47, 127),
+        {"op": "grid", "id": "seq"},
+    ]
+    results, saved = _script(tmp_path, proj, ops)
+    assert all(r["handled"] for r in results[-4:-1])
+    g = results[-1]
+    assert g["on"][1][:3] == [True, True, True]
+    assert g["notes"][1][:3] == [40, 43, 47]
+    assert g["velocity"][1][:3] == [90, 70, 127]
+    assert g["cursor"].startswith("hat, step 4")
+    hat = _lanes(saved)[1]
+    assert hat["pitch"] == "steps" and hat["cell_note"][:3] == [40, 43, 47]
+    # Each note is one undo step.
+    _, saved = _script(tmp_path, proj, [*ops[:-1], {"op": "undo"}])
+    assert _lanes(saved)[1]["cell_note"][:3] == [40, 43, 42]
+
+
+def test_midi_note_wraps_at_the_lanes_end(tmp_path):
+    proj = _proj(tmp_path, BASS)
+    keys = ["cursor left"]  # from step 1 to step 8
+    results, _ = _script(
+        tmp_path, proj, [*_grid_keys(*keys), _note(50), {"op": "grid", "id": "seq"}]
+    )
+    g = results[-1]
+    assert g["notes"][0][7] == 50 and g["cursor"].startswith("bass, step 1")
+
+
+def test_midi_note_sets_every_selected_step_and_keeps_the_selection(tmp_path):
+    proj = _proj(tmp_path)
+    keys = ["cursor down", *["shift + cursor right"] * 3]
+    results, _ = _script(
+        tmp_path, proj, [*_grid_keys(*keys), _note(38, 64), {"op": "grid", "id": "seq"}]
+    )
+    g = results[-1]
+    assert g["notes"][1][:4] == [38] * 4 and g["velocity"][1][:4] == [64] * 4
+    assert all(g["on"][1][:4])
+    assert _sel(g) == [(1, j) for j in range(4)]
+    assert g["cursor"].startswith("hat, step 4")  # the cursor stays put
+
+
+def test_midi_note_fills_the_open_step_editor(tmp_path):
+    proj = _proj(tmp_path)
+    results, saved = _script(
+        tmp_path,
+        proj,
+        [*_grid_keys("cursor down", "return"), _note(51), {"op": "step_editor"}],
+    )
+    assert results[-1]["open"] and results[-1]["note"] == "D#3"
+    # Nothing changes until the editor applies it.
+    assert _lanes(saved)[1] == _lanes(_script(tmp_path, proj, [])[1])[1]
+
+
+def test_midi_notes_are_ignored_outside_the_grid(tmp_path):
+    proj = _proj(tmp_path)
+    results, saved = _script(
+        tmp_path, proj, [{"op": "select", "ids": ["seq"]}, _note(60)]
+    )
+    assert results[-1]["handled"] is False
+    assert _lanes(saved) == _lanes(_script(tmp_path, proj, [])[1])
+
+
+def test_note_ons_from_the_midi_input_reach_note_entry():
+    # Bytes through LiveEngine's input callback: note-ons pass in order,
+    # note-offs, velocity-0 note-ons, CC and clock do not.
+    res = subprocess.run(
+        [str(DESKTOP_BIN), "--note-entry-selftest"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout:{res.stdout}\nstderr:{res.stderr}"
+    assert "note entry selftest: ok" in res.stdout

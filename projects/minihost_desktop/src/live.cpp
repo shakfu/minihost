@@ -219,6 +219,18 @@ void LiveEngine::pushIncomingMidi(const unsigned char* data, size_t len)
     if (len >= 2) ev.data1  = data[1];
     if (len >= 3) ev.data2  = data[2];
 
+    // A note-on also goes to the grid's note entry; overflow drops it.
+    if (len == 3 && (ev.status & 0xF0) == 0x90 && ev.data2 > 0)
+    {
+        const auto h = note_entry_head_.load(std::memory_order_relaxed);
+        const auto n = (h + 1) % kNoteEntryCapacity;
+        if (n != note_entry_tail_.load(std::memory_order_acquire))
+        {
+            note_entry_ring_[h] = { ev.data1 & 0x7F, ev.data2 & 0x7F };
+            note_entry_head_.store(n, std::memory_order_release);
+        }
+    }
+
     // SPSC ring push (single-producer here: libremidi calls this on a
     // dedicated MIDI thread per port).
     const auto head = midi_head_.load(std::memory_order_relaxed);
@@ -228,6 +240,16 @@ void LiveEngine::pushIncomingMidi(const unsigned char* data, size_t len)
     midi_ring_[head].ev      = ev;
     midi_ring_[head].time_ns = mh_midi_clock_ns();
     midi_head_.store(next, std::memory_order_release);
+}
+
+bool LiveEngine::popNoteEntry(int& note, int& velocity)
+{
+    const auto t = note_entry_tail_.load(std::memory_order_relaxed);
+    if (t == note_entry_head_.load(std::memory_order_acquire)) return false;
+    note     = note_entry_ring_[t].note;
+    velocity = note_entry_ring_[t].velocity;
+    note_entry_tail_.store((t + 1) % kNoteEntryCapacity, std::memory_order_release);
+    return true;
 }
 
 void LiveEngine::loadSettingsFromXml(const juce::String& xml)

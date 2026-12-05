@@ -85,6 +85,11 @@
 //       Headless parse + re-save to <input>.resaved.json. Exercises the
 //       C++ project writer against the Python parser without UI input.
 //
+//   minihost_desktop --note-entry-selftest
+//       Feeds MIDI bytes through LiveEngine's input callback and checks
+//       which reach the grid's note entry. Exit 0 on success. Driven by
+//       tests/test_desktop_step_grid.py.
+//
 //   minihost_desktop --ab-selftest
 //       Checks the A/B Compare null test and switching (ab_compare.h).
 //       Exit 0 on success. Driven by tests/test_desktop_ab.py.
@@ -1029,6 +1034,14 @@ public:
             canvas_->setOnNodeRenamed(on_node_renamed_);
             status_bar_ = std::make_unique<StatusBar>(
                 status_actions_, live_engine_getter_, *canvas_);
+            // Notes played on the MIDI input enter steps in the grid.
+            note_entry_timer_ = std::make_unique<CallbackTimer>([this] {
+                auto* e = live_engine_getter_ ? live_engine_getter_() : nullptr;
+                int note = 0, velocity = 0;
+                while (e != nullptr && e->popNoteEntry(note, velocity))
+                    if (canvas_ != nullptr) canvas_->gridNoteIn(note, velocity);
+            });
+            note_entry_timer_->startTimerHz(60);
             properties_panel_ = std::make_unique<PropertiesPanel>(*canvas_);
             properties_panel_->setExtraRows(extra_rows_);
             canvas_->setOnSelectionChanged([this]() {
@@ -1601,6 +1614,7 @@ private:
     juce::TooltipWindow                tooltip_window_;  // shows canvas pin and button tooltips
     std::unique_ptr<CanvasComponent>   canvas_;
     std::unique_ptr<StatusBar>         status_bar_;
+    std::unique_ptr<CallbackTimer>     note_entry_timer_;   // after canvas_: stops first
     std::unique_ptr<PropertiesPanel>   properties_panel_;  // after canvas_: it refers to it
     ProjectView                        project_view_;
     CanvasComponent::PluginListFn      plugin_list_;
@@ -1892,6 +1906,13 @@ public:
                 return;
             }
             runSaveRoundtrip(juce::File(path));
+            return;
+        }
+
+        if (args.removeOptionIfFound("--note-entry-selftest"))
+        {
+            setApplicationReturnValue(runNoteEntrySelfTest());
+            quit();
             return;
         }
 
@@ -3460,6 +3481,39 @@ private:
     }
 
     // Checks compareAudio and AbSource (ab_compare.h). Exit 0 or 1.
+    // Note-ons with velocity > 0 reach popNoteEntry in order; other
+    // messages do not; a full ring drops new notes. Exit 0 or 1.
+    static int runNoteEntrySelfTest()
+    {
+        int failures = 0;
+        auto check = [&](bool ok, const char* what) {
+            if (!ok) { std::fprintf(stderr, "note entry selftest: %s\n", what); ++failures; }
+        };
+        LiveEngine engine;
+        auto send = [&](std::initializer_list<unsigned char> bytes) {
+            const std::vector<unsigned char> b(bytes);
+            LiveEngine::midiCallback(b.data(), b.size(), &engine);
+        };
+        int note = 0, vel = 0;
+        check(!engine.popNoteEntry(note, vel), "empty at start");
+        send({ 0x90, 60, 100 });   // note-on, channel 1
+        send({ 0x80, 60, 0 });     // note-off
+        send({ 0x9F, 62, 0 });     // note-on at velocity 0 is a note-off
+        send({ 0xB0, 1, 64 });     // CC
+        send({ 0x9F, 64, 30 });    // note-on, channel 16
+        send({ 0xF8 });            // clock
+        check(engine.popNoteEntry(note, vel) && note == 60 && vel == 100, "first note");
+        check(engine.popNoteEntry(note, vel) && note == 64 && vel == 30, "second note");
+        check(!engine.popNoteEntry(note, vel), "only note-ons pass");
+        for (int i = 0; i < 100; ++i) send({ 0x90, (unsigned char) i, 1 });
+        int count = 0, last = -1;
+        bool ordered = true;
+        while (engine.popNoteEntry(note, vel)) { ordered &= note == last + 1; last = note; ++count; }
+        check(count == 63 && ordered, "a full ring keeps the first 63, in order");
+        std::printf("note entry selftest: %s\n", failures == 0 ? "ok" : "FAILED");
+        return failures == 0 ? 0 : 1;
+    }
+
     static int runAbSelfTest()
     {
         int failures = 0;

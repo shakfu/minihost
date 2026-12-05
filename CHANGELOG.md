@@ -24,6 +24,10 @@
     {"name": "hat", "rhythm": "steps", "cells": "..x...x...x...x.", "pitch": "fixed", "note": 42}]}
   ```
 
+- Desktop: `step_sequencer` steps can be selected and edited together. Shift+arrows select a range, Cmd+click toggles a step, Cmd+drag selects lanes by steps. Return opens the step editor for all of them; a field whose steps differ shows "mixed" and, left empty, keeps each step's value. Space, Delete, A-G, 0-9, Alt+arrows and Shift+drag apply to every selected step, as one undo step.
+
+- Desktop: notes played on the MIDI input (Audio > MIDI Input...) enter steps in a `step_sequencer` grid. Each note sets the cursor's step, with the played velocity, and moves the cursor on, so a line is entered by playing it. With steps selected, a note sets all of them; with the step editor open, it fills the note field. It works with Live off; with Live on, the notes also play as before.
+
 - Sequencer modes, for `sequencer` and each `step_sequencer` lane: `rhythm` is `random`, `euclidean` (`hits`, `rotate`) or `steps` (`cells`, drawn hits as `"x..x"`); `pitch` is `scale`, `fixed` (`note`) or `steps` (`cell_note`). `cell_velocity` sets a step's velocity in any rhythm. Euclidean spreads `hits` evenly over `steps` and ignores `density`; in `euclidean` and `steps` rhythm, `mutate` varies pitch and velocity but not which steps play. Defaults (`random`, `scale`) play existing projects unchanged. Modes on one kind were chosen over a kind per rule, so the step grid, gate, seed and live edits stay shared.
 
 - Sequencer notes now last at least one sample. A note shorter than half a sample (gate 0.01 on a step under 50 samples) had its note-off at its own note-on's sample, so merging lanes by (sample, note-off first) would have left it sounding.

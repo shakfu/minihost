@@ -1442,6 +1442,9 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
     step_editor_.reset();
     grabKeyboardFocus();
     const auto p = toCanvas(e.position);
+    // A press off the grid's node drops its step selection.
+    if (const int h = hitTestNode(p); h < 0 || nodes_[(size_t) h].id != grid_cursor_.id)
+        grid_sel_.clear();
     if (scope_.isNotEmpty() && scopeBar().contains(e.position)) { closeChain(); return; }
 
     if (e.mods.isMiddleButtonDown() || (e.mods.isAltDown() && e.mods.isLeftButtonDown()))
@@ -1501,8 +1504,8 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
 
     // Node body -- select, then move the selection.
     const int hit = hitTestNode(p);
-    if (hit >= 0 && !e.mods.isCommandDown()
-        && gridMouseDown(hit, p, false, e.getScreenPosition(), e.mods.isShiftDown()))
+    if (hit >= 0 && gridMouseDown(hit, p, false, e.getScreenPosition(), e.mods.isShiftDown(),
+                                  e.mods.isCommandDown()))
         return;
     if (hit >= 0)
     {
@@ -2949,9 +2952,10 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         { error = "drag needs from: [x, y] and to: [x, y]"; return false; }
         const juce::Point<float> a((float) (double) (*from)[0], (float) (double) (*from)[1]);
         const juce::Point<float> b((float) (double) (*to)[0],   (float) (double) (*to)[1]);
-        // "shift": true holds Shift through the drag.
+        // "shift": true / "cmd": true hold Shift / Cmd through the drag.
         const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier
-                                      | ((bool) op["shift"] ? juce::ModifierKeys::shiftModifier : 0));
+                                      | ((bool) op["shift"] ? juce::ModifierKeys::shiftModifier : 0)
+                                      | ((bool) op["cmd"] ? juce::ModifierKeys::commandModifier : 0));
         auto src = juce::Desktop::getInstance().getMainMouseSource();
         const auto down = a.transformedBy(viewTransform());
         auto event = [&](juce::Point<float> canvas_pos) {
@@ -2981,7 +2985,9 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
             if (i < 0) return false;
             pos = nodes_[(size_t) i].bounds.getCentre().transformedBy(viewTransform());
         }
-        const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier);
+        // "cmd": true holds Cmd.
+        const juce::ModifierKeys mods(juce::ModifierKeys::leftButtonModifier
+                                      | ((bool) op["cmd"] ? juce::ModifierKeys::commandModifier : 0));
         auto src = juce::Desktop::getInstance().getMainMouseSource();
         const juce::MouseEvent ev(src, pos, mods, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                   this, this, juce::Time::getCurrentTime(), pos,
@@ -3029,6 +3035,17 @@ bool CanvasComponent::applyScriptOp(const juce::var& op,
         result.setProperty("add", rect(gridRow(n, (int) sp->lanes.size())));
 
         result.setProperty("cursor", gridCursorText());
+        juce::Array<juce::var> sel;
+        if (grid_cursor_.id == n.id)
+            for (const auto& [l, j] : grid_sel_) sel.add(juce::Array<juce::var>{ l, j });
+        result.setProperty("selected", sel);
+        return true;
+    }
+    if (name == "midi_note")
+    {
+        // A note-on from the MIDI input, as the app's note-entry poll delivers it.
+        result.setProperty("handled", gridNoteIn((int) op["note"],
+                                                 op.hasProperty("velocity") ? (int) op["velocity"] : 100));
         return true;
     }
     if (name == "step_editor")
@@ -4252,6 +4269,16 @@ void CanvasComponent::paintStepGrid(juce::Graphics& g, const NodeLayout& n) cons
                 g.drawRect(cell, sc);
             }
         }
+        if (grid_cursor_.id == n.id)
+            for (const auto& [l, j] : grid_sel_)
+                if (l == k && j < lane.steps)
+                {
+                    const auto cell = gridCell(n, k, j);
+                    g.setColour(kSelection.withAlpha(0.3f));
+                    g.fillRect(cell);
+                    g.setColour(kSelection.withAlpha(0.8f));
+                    g.drawRect(cell.reduced(sc), sc);
+                }
         if (grid_cursor_.active && grid_cursor_.id == n.id && grid_cursor_.lane == k)
         {
             g.setColour(kSelection);
@@ -4426,20 +4453,25 @@ void CanvasComponent::addLane(const juce::String& id)
 }
 
 bool CanvasComponent::gridMouseDown(int node_index, juce::Point<float> p, bool popup,
-                                    juce::Point<int> screen_pos, bool shift)
+                                    juce::Point<int> screen_pos, bool shift, bool cmd)
 {
     const auto& n = nodes_[(size_t) node_index];
     if (n.kind != "step_sequencer") return false;
     const auto hit = hitTestGrid(n, p);
     if (hit.lane < 0 && !hit.add) return false;
     const auto id = n.id;
-    // Shift on anything but an on cell extends the selection, as elsewhere.
-    if (shift && (hit.step < 0 || hit.label || !gridCellOn(id, hit.lane, hit.step)))
-        return false;
+    const bool on_step = hit.step >= 0 && !hit.label && !hit.mute && !hit.solo;
+    // Off a step, Shift and Cmd keep their canvas meaning (extend the
+    // node selection); so does Shift on an off step.
+    if ((shift || cmd) && !on_step) return false;
+    if (shift && !cmd && !gridCellOn(id, hit.lane, hit.step)) return false;
+    if (grid_cursor_.id != id) grid_sel_.clear();
     selectOnly(id);
+    const GridStep here { hit.lane, hit.step };
     if (popup)
     {
         if (hit.lane < 0) return false;
+        if (!grid_sel_.count(here)) grid_sel_.clear();
         showLaneMenu(id, hit.lane, screen_pos, hit.label ? -1 : hit.step);
         return true;
     }
@@ -4454,23 +4486,68 @@ bool CanvasComponent::gridMouseDown(int node_index, juce::Point<float> p, bool p
     grid_drag_.start_step = grid_drag_.last_step = hit.step;
     grid_drag_.start = p;
     drag_kind_ = DragKind::GridEdit;
-    if (shift)
+    if (cmd)
     {
-        grid_drag_.mode       = GridGesture::Mode::Adjust;
-        grid_drag_.note_start = gridCellNote(id, hit.lane, hit.step);
-        grid_drag_.vel_start  = gridCellVelocity(id, hit.lane, hit.step);
+        // Toggle this step; a drag then adds the range from it.
+        if (grid_sel_.erase(here) == 0) grid_sel_.insert(here);
+        grid_sel_base_ = grid_sel_;
+        grid_sel_base_.erase(here);
+        grid_anchor_ = here;
+        grid_drag_.mode = GridGesture::Mode::Select;
     }
-    else if (gridCellOn(id, hit.lane, hit.step))
-        grid_drag_.mode = GridGesture::Mode::Pending;   // a click turns it off, a drag erases
+    else if (shift)
+    {
+        // Moves every selected on step if this one is selected, else this one.
+        if (!grid_sel_.count(here)) grid_sel_.clear();
+        grid_drag_.mode = GridGesture::Mode::Adjust;
+        for (const auto& [l, j] : gridTargets())
+            if (gridCellOn(id, l, j))
+                grid_drag_.starts.push_back({ l, j, gridCellNote(id, l, j), gridCellVelocity(id, l, j) });
+    }
     else
     {
-        grid_drag_.mode     = GridGesture::Mode::Paint;
-        grid_drag_.paint_on = true;
-        setGridCell(id, hit.lane, hit.step, true);
+        grid_sel_.clear();
+        if (gridCellOn(id, hit.lane, hit.step))
+            grid_drag_.mode = GridGesture::Mode::Pending;   // a click turns it off, a drag erases
+        else
+        {
+            grid_drag_.mode     = GridGesture::Mode::Paint;
+            grid_drag_.paint_on = true;
+            setGridCell(id, hit.lane, hit.step, true);
+        }
     }
     syncProxies();
     repaint();
     return true;
+}
+
+std::set<CanvasComponent::GridStep> CanvasComponent::gridRange(const juce::String& id,
+                                                                GridStep a, GridStep b) const
+{
+    std::set<GridStep> out;
+    const auto* s = stepSpec(id);
+    if (s == nullptr) return out;
+    for (int l = std::min(a.first, b.first); l <= std::max(a.first, b.first); ++l)
+        if (l >= 0 && l < (int) s->lanes.size())
+            for (int j = std::min(a.second, b.second);
+                 j <= std::max(a.second, b.second) && j < s->lanes[(size_t) l].steps; ++j)
+                out.insert({ l, j });
+    return out;
+}
+
+std::vector<CanvasComponent::GridStep> CanvasComponent::gridTargets() const
+{
+    const auto* s = stepSpec(grid_cursor_.id);
+    if (s == nullptr) return {};
+    auto valid = [s](GridStep t) {
+        return t.first >= 0 && t.first < (int) s->lanes.size()
+            && t.second >= 0 && t.second < s->lanes[(size_t) t.first].steps;
+    };
+    std::vector<GridStep> out;
+    for (const auto& t : grid_sel_) if (valid(t)) out.push_back(t);
+    if (out.empty() && valid({ grid_cursor_.lane, grid_cursor_.step }))
+        out.push_back({ grid_cursor_.lane, grid_cursor_.step });
+    return out;
 }
 
 void CanvasComponent::gridMouseDrag(juce::Point<float> p)
@@ -4497,14 +4574,28 @@ void CanvasComponent::gridMouseDrag(juce::Point<float> p)
     }
     if (d.mode == GridGesture::Mode::Pitch)
     {
-        // A semitone per 4 pixels, up is higher.
-        setGridNote(d.id, d.lane, d.start_step, d.note_start - (int) std::lround(delta.y / 4.0f));
+        // A semitone per 4 pixels, up is higher; every moved step by the same.
+        const int dn = -(int) std::lround(delta.y / 4.0f);
+        for (const auto& st : d.starts) setGridNote(d.id, st.lane, st.step, st.note + dn);
         return;
     }
     if (d.mode == GridGesture::Mode::Velocity)
     {
         // One velocity step per pixel, right is louder.
-        setGridVelocity(d.id, d.lane, d.start_step, d.vel_start + (int) std::lround(delta.x));
+        const int dv = (int) std::lround(delta.x);
+        for (const auto& st : d.starts) setGridVelocity(d.id, st.lane, st.step, st.velocity + dv);
+        return;
+    }
+    if (d.mode == GridGesture::Mode::Select)
+    {
+        if (!moved) return;
+        const auto h = hitTestGrid(n, p);
+        if (h.lane < 0 || h.step < 0) return;
+        grid_sel_ = grid_sel_base_;
+        for (const auto& t : gridRange(d.id, grid_anchor_, { h.lane, h.step })) grid_sel_.insert(t);
+        grid_cursor_.lane = h.lane;
+        grid_cursor_.step = h.step;
+        repaint();
         return;
     }
     // Paint along the lane, every step between the last one and here.
@@ -4533,7 +4624,9 @@ std::vector<CanvasComponent::MenuItem> CanvasComponent::laneMenuItems(const juce
     juce::ignoreUnused(lane);
     std::vector<MenuItem> items;
     if (step >= 0)
-        items = { { kLaneSetNote, "Edit Step " + juce::String(step + 1) + "...", true },
+        items = { { kLaneSetNote, grid_sel_.size() > 1 && grid_sel_.count({ lane, step })
+                                      ? "Edit " + juce::String((int) grid_sel_.size()) + " Steps..."
+                                      : "Edit Step " + juce::String(step + 1) + "...", true },
                   { 0, {}, false } };
     std::vector<MenuItem> rest {
         { kLaneEuclid, "Euclidean...", true },
@@ -4745,7 +4838,10 @@ void CanvasComponent::openStepEditor(const juce::String& id, int lane, int step)
 {
     const int i = indexOf(id);
     if (i < 0) return;
+    // The selection, if this step is in it; else this step alone.
+    if (grid_cursor_.id != id || !grid_sel_.count({ lane, step })) grid_sel_.clear();
     grid_cursor_ = { id, lane, step, true };
+    const auto targets = gridTargets();
     auto close = [sp = SafePointer<CanvasComponent>(this)] {
         // Not from inside the editor's own callback.
         juce::MessageManager::callAsync([sp] {
@@ -4755,17 +4851,28 @@ void CanvasComponent::openStepEditor(const juce::String& id, int lane, int step)
             sp->repaint();
         });
     };
-    auto apply = [this, id, lane, step](const juce::String& note, const juce::String& vel) {
-        if (!parseNote(note)) return juce::String("note");
+    // An empty field leaves each step's value; the first step's result
+    // stands for all, since the checks do not depend on the step.
+    auto apply = [this, id, targets](const juce::String& note, const juce::String& vel) {
+        if (note.trim().isNotEmpty() && !parseNote(note)) return juce::String("note");
         auto* o = new juce::DynamicObject();
-        o->setProperty("note", note);
-        o->setProperty("velocity", vel);
-        return applyLaneItem(id, lane, kLaneSetNote, juce::var(o), step) ? juce::String()
-                                                                         : juce::String("velocity");
+        if (note.trim().isNotEmpty()) o->setProperty("note", note);
+        if (vel.trim().isNotEmpty()) o->setProperty("velocity", vel);
+        const juce::var fields(o);
+        UndoGroup group(*this);
+        for (const auto& [l, j] : targets)
+            if (!applyLaneItem(id, l, kLaneSetNote, fields, j)) return juce::String("velocity");
+        return juce::String();
     };
-    step_editor_ = std::make_unique<StepEditor>(noteName(gridCellNote(id, lane, step)),
-                                                 gridCellOn(id, lane, step)
-                                                     ? gridCellVelocity(id, lane, step) : 100,
+    // A field shows the value its steps share; else it is empty ("mixed").
+    juce::StringArray notes, vels;
+    for (const auto& [l, j] : targets)
+    {
+        notes.addIfNotAlreadyThere(noteName(gridCellNote(id, l, j)));
+        vels.addIfNotAlreadyThere(juce::String(gridCellOn(id, l, j) ? gridCellVelocity(id, l, j) : 100));
+    }
+    step_editor_ = std::make_unique<StepEditor>(notes.size() == 1 ? notes[0] : juce::String(),
+                                                 vels.size() == 1 ? vels[0] : juce::String(),
                                                  apply, close);
     addAndMakeVisible(*step_editor_);
     step_editor_at_ = { id, lane, step };
@@ -4781,7 +4888,7 @@ void CanvasComponent::placeStepEditor()
     if (i < 0) { step_editor_->setVisible(false); return; }
     const auto cell = gridCell(nodes_[(size_t) i], step_editor_at_.lane, step_editor_at_.step);
     const auto at = cell.getBottomLeft().transformedBy(viewTransform()).toInt();
-    auto r = juce::Rectangle<int>(at.x, at.y + 2, 172, 30);
+    auto r = juce::Rectangle<int>(at.x, at.y + 2, 186, 30);
     if (!getLocalBounds().isEmpty()) r = r.constrainedWithin(getLocalBounds());
     step_editor_->setBounds(r);
     step_editor_->setVisible(true);
@@ -4799,7 +4906,12 @@ bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
         if (key != juce::KeyPress::returnKey) return false;
         c = { id, 0, 0, true };
     }
-    else if (key == juce::KeyPress::escapeKey) c.active = false;
+    else if (key == juce::KeyPress::escapeKey)
+    {
+        // First drops the step selection, then leaves the grid.
+        if (!grid_sel_.empty()) grid_sel_.clear();
+        else c.active = false;
+    }
     else if (key.getModifiers().isCommandDown()) return false;   // undo, save, ...
     else
     {
@@ -4821,45 +4933,71 @@ bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
             const int k = key.getKeyCode();
             return k >= '0' && k <= '9' && !shift && !alt ? k - '0' : -1;
         };
-        if (shift && key.isKeyCode(juce::KeyPress::upKey))
-            setGridNote(id, c.lane, c.step, gridCellNote(id, c.lane, c.step) + 1);
-        else if (shift && key.isKeyCode(juce::KeyPress::downKey))
-            setGridNote(id, c.lane, c.step, gridCellNote(id, c.lane, c.step) - 1);
-        else if (shift && key.isKeyCode(juce::KeyPress::rightKey))
-            setGridVelocity(id, c.lane, c.step, gridCellVelocity(id, c.lane, c.step) + 8);
-        else if (shift && key.isKeyCode(juce::KeyPress::leftKey))
-            setGridVelocity(id, c.lane, c.step, gridCellVelocity(id, c.lane, c.step) - 8);
+        const bool arrow = key.isKeyCode(juce::KeyPress::leftKey) || key.isKeyCode(juce::KeyPress::rightKey)
+                        || key.isKeyCode(juce::KeyPress::upKey) || key.isKeyCode(juce::KeyPress::downKey);
+        // Each edit below applies to every selected step, as one undo step.
+        auto each = [&](auto&& fn) {
+            UndoGroup group(*this);
+            for (const auto& [l, j] : gridTargets()) fn(l, j);
+        };
+        if (alt && arrow)
+        {
+            // Up/Down a semitone, Left/Right velocity by 8.
+            const int dn = key.isKeyCode(juce::KeyPress::upKey) ? 1
+                         : key.isKeyCode(juce::KeyPress::downKey) ? -1 : 0;
+            const int dv = key.isKeyCode(juce::KeyPress::rightKey) ? 8
+                         : key.isKeyCode(juce::KeyPress::leftKey) ? -8 : 0;
+            each([&](int l, int j) {
+                if (dn != 0) setGridNote(id, l, j, gridCellNote(id, l, j) + dn);
+                if (dv != 0) setGridVelocity(id, l, j, gridCellVelocity(id, l, j) + dv);
+            });
+        }
         else if (const int pc = pitchClassKey(); pc >= 0 || digit() >= 0)
         {
-            // A-G set the pitch in the note's octave, 0-9 the octave; an
-            // off step turns on. One undo step.
-            const int cur = gridCellNote(id, c.lane, c.step);
-            const int note = pc >= 0 ? cur / 12 * 12 + pc : (digit() + 1) * 12 + cur % 12;
-            UndoGroup group(*this);
-            setGridCell(id, c.lane, c.step, true);
-            setGridNote(id, c.lane, c.step, note);
+            // A-G set the pitch in each note's octave, 0-9 the octave; off
+            // steps turn on.
+            each([&](int l, int j) {
+                const int cur = gridCellNote(id, l, j);
+                setGridCell(id, l, j, true);
+                setGridNote(id, l, j, pc >= 0 ? cur / 12 * 12 + pc : (digit() + 1) * 12 + cur % 12);
+            });
         }
-        else if (key.isKeyCode(juce::KeyPress::leftKey))  c.step = (c.step + steps - 1) % steps;
-        else if (key.isKeyCode(juce::KeyPress::rightKey)) c.step = (c.step + 1) % steps;
-        else if (key.isKeyCode(juce::KeyPress::upKey))
+        else if (arrow)
         {
-            // Through a wrapped lane's rows, then to the lane above, same column.
-            if (c.step >= kGridWrap) c.step -= kGridWrap;
-            else if (c.lane > 0)
+            // Shift extends the selection from where it started; a plain
+            // arrow drops it.
+            if (shift && grid_sel_.empty()) grid_anchor_ = { c.lane, c.step };
+            if (key.isKeyCode(juce::KeyPress::leftKey))  c.step = (c.step + steps - 1) % steps;
+            else if (key.isKeyCode(juce::KeyPress::rightKey)) c.step = (c.step + 1) % steps;
+            else if (key.isKeyCode(juce::KeyPress::upKey))
             {
-                const int above = s->lanes[(size_t) --c.lane].steps;
-                c.step = std::min(above - 1, (laneRows(above) - 1) * kGridWrap + c.step);
+                // Through a wrapped lane's rows, then to the lane above, same column.
+                if (c.step >= kGridWrap) c.step -= kGridWrap;
+                else if (c.lane > 0)
+                {
+                    const int above = s->lanes[(size_t) --c.lane].steps;
+                    c.step = std::min(above - 1, (laneRows(above) - 1) * kGridWrap + c.step);
+                }
             }
-        }
-        else if (key.isKeyCode(juce::KeyPress::downKey))
-        {
-            if (c.step + kGridWrap < steps) c.step += kGridWrap;
-            else if (c.step / kGridWrap + 1 < laneRows(steps)) c.step = steps - 1;   // short last row
-            else if (c.lane < lanes - 1) c.step %= kGridWrap, ++c.lane;
+            else
+            {
+                if (c.step + kGridWrap < steps) c.step += kGridWrap;
+                else if (c.step / kGridWrap + 1 < laneRows(steps)) c.step = steps - 1;   // short last row
+                else if (c.lane < lanes - 1) c.step %= kGridWrap, ++c.lane;
+            }
+            c.step = std::min(c.step, s->lanes[(size_t) c.lane].steps - 1);
+            if (shift) grid_sel_ = gridRange(id, grid_anchor_, { c.lane, c.step });
+            else grid_sel_.clear();
         }
         else if (key == juce::KeyPress::spaceKey)
-            setGridCell(id, c.lane, c.step, !gridCellOn(id, c.lane, c.step));
-        else if (letter('N')) runLaneMenuItem(id, c.lane, kLaneSetNote, {}, c.step);
+        {
+            // Off steps among them turn on; if all are on, all turn off.
+            const auto t = gridTargets();
+            const bool any_off = std::any_of(t.begin(), t.end(), [&](const GridStep& x) {
+                return !gridCellOn(id, x.first, x.second); });
+            each([&](int l, int j) { setGridCell(id, l, j, any_off); });
+        }
+        else if (letter('N') || key == juce::KeyPress::returnKey) openStepEditor(id, c.lane, c.step);
         else if (letter('M')) toggleLaneFlag(id, c.lane, false);
         else if (letter('S')) toggleLaneFlag(id, c.lane, true);
         else if (letter('L'))
@@ -4867,9 +5005,8 @@ bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
             if (auto it = proxies_.find(id); it != proxies_.end())
                 showLaneMenu(id, c.lane, it->second->getScreenBounds().getCentre(), c.step);
         }
-        else if (key == juce::KeyPress::returnKey) openStepEditor(id, c.lane, c.step);
         else if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
-            setGridCell(id, c.lane, c.step, false);
+            each([&](int l, int j) { setGridCell(id, l, j, false); });
         else return false;
         if (c.lane < (int) s->lanes.size())
             c.step = std::min(c.step, s->lanes[(size_t) c.lane].steps - 1);
@@ -4878,6 +5015,33 @@ bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
     if (auto it = proxies_.find(id); it != proxies_.end())
         if (auto* h = it->second->getAccessibilityHandler())
             h->notifyAccessibilityEvent(juce::AccessibilityEvent::valueChanged);
+    repaint();
+    return true;
+}
+
+bool CanvasComponent::gridNoteIn(int note, int velocity)
+{
+    auto& c = grid_cursor_;
+    auto* s = stepSpec(c.id);
+    if (s == nullptr || !c.active || selection_.size() != 1 || selection_[0] != c.id) return false;
+    if (step_editor_ != nullptr)
+    {
+        step_editor_->setNote(noteName(juce::jlimit(0, 127, note)));
+        return true;
+    }
+    {
+        UndoGroup group(*this);
+        for (const auto& [l, j] : gridTargets())
+        {
+            setGridCell(c.id, l, j, true);
+            setGridNote(c.id, l, j, note);
+            setGridVelocity(c.id, l, j, velocity);
+        }
+    }
+    // Step entry: without a selection, the next note goes to the next step.
+    if (grid_sel_.empty() && c.lane < (int) s->lanes.size())
+        c.step = (c.step + 1) % s->lanes[(size_t) c.lane].steps;
+    syncProxies();
     repaint();
     return true;
 }
@@ -4895,6 +5059,7 @@ juce::String CanvasComponent::gridCursorText() const
     juce::String text = name + ", step " + juce::String(j + 1) + ", "
          + (st.on ? "on, velocity " + juce::String(st.velocity) : juce::String("off"));
     if (st.on) text << ", note " << noteName(st.note);
+    if (grid_sel_.size() > 1) text << ", " << (int) grid_sel_.size() << " steps selected";
     if (p.mute) text << ", lane muted";
     else if (p.solo) text << ", lane soloed";
     else if (laneSilenced(*s, k)) text << ", lane silenced by solo";
