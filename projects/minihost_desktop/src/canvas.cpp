@@ -3975,6 +3975,8 @@ constexpr float kGridLabelWidth = 76.0f;
 constexpr float kGridCell       = 28.0f;   // square
 constexpr float kGridAddRow     = 16.0f;
 constexpr float kGridFont       = 11.0f;
+constexpr int   kGridWrap       = 16;      // steps per row; a longer lane takes more rows
+int laneRows(int steps) { return std::max(1, (steps + kGridWrap - 1) / kGridWrap); }
 constexpr float kGridToggle     = 12.0f;
 constexpr int   kStepVelocity   = 100;   // a step turned on by hand
 constexpr int   kStepNote       = 48;    // C3: a new lane's note
@@ -4004,13 +4006,14 @@ namespace {
 // Width and height of a step sequencer's grid at scale 1.
 juce::Point<float> gridNatural(const project::StepSequencerNodeSpec* s)
 {
-    int lanes = 0, steps = 1;
+    int rows = 0, cols = 1;
     if (s != nullptr)
-    {
-        lanes = (int) s->lanes.size();
-        for (const auto& l : s->lanes) steps = std::max(steps, l.steps);
-    }
-    return { kGridLabelWidth + kGridCell * (float) steps, kGridCell * (float) lanes + kGridAddRow };
+        for (const auto& l : s->lanes)
+        {
+            rows += laneRows(l.steps);
+            cols = std::max(cols, std::min(l.steps, kGridWrap));
+        }
+    return { kGridLabelWidth + kGridCell * (float) cols, kGridCell * (float) rows + kGridAddRow };
 }
 } // namespace
 
@@ -4044,15 +4047,19 @@ float CanvasComponent::gridNaturalWidth(const NodeLayout& n) const
     return gridNatural(stepSpec(n.id)).x + n.bounds.getWidth() - gridArea(n).getWidth();
 }
 
-juce::Rectangle<float> CanvasComponent::gridRow(const NodeLayout& n, int row) const
+juce::Rectangle<float> CanvasComponent::gridRow(const NodeLayout& n, int lane) const
 {
+    // A lane's block: one row per kGridWrap steps. Past the last lane, the "+" row.
     const auto* s = stepSpec(n.id);
     const int lanes = s != nullptr ? (int) s->lanes.size() : 0;
     const float k = gridScale(n);
     const auto a = gridArea(n);
     const float w = gridNatural(s).x * k, cell = kGridCell * k;
-    if (row >= lanes) return { a.getX(), a.getY() + cell * (float) lanes, w, kGridAddRow * k };
-    return { a.getX(), a.getY() + cell * (float) row, w, cell };
+    int top = 0;
+    for (int i = 0; i < std::min(lane, lanes); ++i) top += laneRows(s->lanes[(size_t) i].steps);
+    if (lane >= lanes) return { a.getX(), a.getY() + cell * (float) top, w, kGridAddRow * k };
+    return { a.getX(), a.getY() + cell * (float) top, w,
+             cell * (float) laneRows(s->lanes[(size_t) lane].steps) };
 }
 
 juce::Rectangle<float> CanvasComponent::gridLabel(const NodeLayout& n, int lane) const
@@ -4066,16 +4073,37 @@ juce::Rectangle<float> CanvasComponent::gridCell(const NodeLayout& n, int lane, 
     if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return {};
     const auto row = gridRow(n, lane);
     const float k = gridScale(n), cell = kGridCell * k;
-    return { row.getX() + kGridLabelWidth * k + cell * (float) step, row.getY(), cell, cell };
+    return { row.getX() + kGridLabelWidth * k + cell * (float) (step % kGridWrap),
+             row.getY() + cell * (float) (step / kGridWrap), cell, cell };
+}
+
+int CanvasComponent::gridStepAt(const NodeLayout& n, int lane, juce::Point<float> p, bool clamp) const
+{
+    const auto* s = stepSpec(n.id);
+    if (s == nullptr || lane < 0 || lane >= (int) s->lanes.size()) return -1;
+    const int steps = s->lanes[(size_t) lane].steps;
+    const auto first = gridCell(n, lane, 0);
+    int col = (int) std::floor((p.x - first.getX()) / first.getWidth());
+    int row = (int) std::floor((p.y - first.getY()) / first.getHeight());
+    if (clamp)
+    {
+        col = juce::jlimit(0, kGridWrap - 1, col);
+        row = juce::jlimit(0, laneRows(steps) - 1, row);
+        return std::min(row * kGridWrap + col, steps - 1);
+    }
+    if (col < 0 || col >= kGridWrap || row < 0) return -1;
+    const int j = row * kGridWrap + col;
+    return j < steps ? j : -1;
 }
 
 juce::Rectangle<float> CanvasComponent::gridToggle(const NodeLayout& n, int lane, bool solo) const
 {
+    // In the lane's first row.
     const auto label = gridLabel(n, lane);
     const float k = gridScale(n);
     const float size = kGridToggle * k;
     const float x = label.getRight() - 2.0f * k - (solo ? 1 : 2) * (size + 2.0f * k);
-    return { x, label.getCentreY() - size / 2.0f, size, size };
+    return { x, label.getY() + kGridCell * k / 2.0f - size / 2.0f, size, size };
 }
 
 bool CanvasComponent::laneSilenced(const project::StepSequencerNodeSpec& s, int lane) const
@@ -4115,10 +4143,8 @@ CanvasComponent::GridHit CanvasComponent::hitTestGrid(const NodeLayout& n,
             if (gridToggle(n, k, solo).expanded(1.0f, 4.0f).contains(p))
             { (solo ? h.solo : h.mute) = true; return h; }
         if (gridLabel(n, k).contains(p)) { h.label = true; return h; }
-        const auto first = gridCell(n, k, 0);
-        const int j = (int) ((p.x - first.getX()) / first.getWidth());
-        if (j < 0 || j >= s->lanes[(size_t) k].steps) return {};   // past a shorter lane
-        h.step = j;
+        h.step = gridStepAt(n, k, p, false);
+        if (h.step < 0) return {};   // past a shorter lane's last step
         return h;
     }
     return h;
@@ -4154,7 +4180,7 @@ void CanvasComponent::paintStepGrid(juce::Graphics& g, const NodeLayout& n) cons
                                                               : "lane " + juce::String(k + 1);
         if (lane.rhythm == MH_SEQ_RHYTHM_EUCLIDEAN) text << " E" << lane.hits;
         if (lane.rhythm == MH_SEQ_RHYTHM_RANDOM)    text << " ~";
-        auto text_area = label.reduced(3.0f * sc, 0.0f);
+        auto text_area = label.withHeight(kGridCell * sc).reduced(3.0f * sc, 0.0f);
         text_area.setRight(gridToggle(n, k, false).getX() - sc);
         g.drawFittedText(text, text_area.toNearestInt(),
                          juce::Justification::centredLeft, 1, 0.8f);
@@ -4169,6 +4195,22 @@ void CanvasComponent::paintStepGrid(juce::Graphics& g, const NodeLayout& n) cons
             g.drawText(solo ? "S" : "M", box, juce::Justification::centred, false);
         }
         const float alpha = laneSilenced(*s, k) ? 0.35f : 1.0f;
+        // A wrapped lane: each further row says which steps it holds, and
+        // a line sets the lane apart from its neighbours.
+        const int rows = laneRows(lane.steps);
+        g.setColour(kSubtitle.withAlpha(0.6f));
+        g.setFont(juce::FontOptions(kGridFont * sc * 0.9f));
+        for (int r = 1; r < rows; ++r)
+            g.drawText(juce::String(r * kGridWrap + 1) + "-"
+                           + juce::String(std::min(lane.steps, (r + 1) * kGridWrap)),
+                       label.withTrimmedTop(kGridCell * sc * (float) r).withHeight(kGridCell * sc)
+                            .reduced(3.0f * sc, 0.0f),
+                       juce::Justification::centredRight, false);
+        if (k > 0 && (rows > 1 || laneRows(s->lanes[(size_t) k - 1].steps) > 1))
+        {
+            g.setColour(kSubtitle.withAlpha(0.35f));
+            g.fillRect(label.getX(), label.getY() - 0.5f * sc, gridRow(n, k).getWidth(), sc);
+        }
 
         const long long pass = gridPassStart(lane);
         const double step_len = lane.rate * 60.0 * doc_->sample_rate / bpm;
@@ -4465,10 +4507,8 @@ void CanvasComponent::gridMouseDrag(juce::Point<float> p)
         setGridVelocity(d.id, d.lane, d.start_step, d.vel_start + (int) std::lround(delta.x));
         return;
     }
-    // Paint along the lane, every cell between the last one and here.
-    const int steps = stepSpec(d.id)->lanes[(size_t) d.lane].steps;
-    const auto first = gridCell(n, d.lane, 0);
-    const int to = juce::jlimit(0, steps - 1, (int) ((p.x - first.getX()) / first.getWidth()));
+    // Paint along the lane, every step between the last one and here.
+    const int to = gridStepAt(n, d.lane, p, true);
     for (int j = std::min(d.last_step, to); j <= std::max(d.last_step, to); ++j)
         setGridCell(d.id, d.lane, j, d.paint_on);
     d.last_step = to;
@@ -4801,8 +4841,22 @@ bool CanvasComponent::gridKeyPressed(const juce::KeyPress& key)
         }
         else if (key.isKeyCode(juce::KeyPress::leftKey))  c.step = (c.step + steps - 1) % steps;
         else if (key.isKeyCode(juce::KeyPress::rightKey)) c.step = (c.step + 1) % steps;
-        else if (key.isKeyCode(juce::KeyPress::upKey))    c.lane = std::max(0, c.lane - 1);
-        else if (key.isKeyCode(juce::KeyPress::downKey))  c.lane = std::min(lanes - 1, c.lane + 1);
+        else if (key.isKeyCode(juce::KeyPress::upKey))
+        {
+            // Through a wrapped lane's rows, then to the lane above, same column.
+            if (c.step >= kGridWrap) c.step -= kGridWrap;
+            else if (c.lane > 0)
+            {
+                const int above = s->lanes[(size_t) --c.lane].steps;
+                c.step = std::min(above - 1, (laneRows(above) - 1) * kGridWrap + c.step);
+            }
+        }
+        else if (key.isKeyCode(juce::KeyPress::downKey))
+        {
+            if (c.step + kGridWrap < steps) c.step += kGridWrap;
+            else if (c.step / kGridWrap + 1 < laneRows(steps)) c.step = steps - 1;   // short last row
+            else if (c.lane < lanes - 1) c.step %= kGridWrap, ++c.lane;
+        }
         else if (key == juce::KeyPress::spaceKey)
             setGridCell(id, c.lane, c.step, !gridCellOn(id, c.lane, c.step));
         else if (letter('N')) runLaneMenuItem(id, c.lane, kLaneSetNote, {}, c.step);

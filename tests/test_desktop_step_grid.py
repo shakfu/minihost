@@ -635,3 +635,96 @@ def test_adding_a_lane_grows_the_node_by_a_row(tmp_path):
     h0, h1 = results[0]["bounds"]["seq"][3], results[2]["bounds"]["seq"][3]
     assert h1 - h0 == 28
     assert all(c[2] == c[3] == 28 for row in results[3]["cells"] for c in row)
+
+
+LEAD = {
+    "name": "lead",
+    "steps": 40,
+    "rhythm": "steps",
+    "cells": "x" * 40,
+    "pitch": "fixed",
+    "note": 60,
+}
+PERC = {
+    "name": "perc",
+    "steps": 12,
+    "rhythm": "steps",
+    "cells": "",
+    "pitch": "fixed",
+    "note": 39,
+}
+
+
+def test_a_long_lane_wraps_at_16_steps(tmp_path):
+    proj = _proj(tmp_path, KICK, LEAD, PERC)
+    results, _ = _script(
+        tmp_path, proj, [{"op": "bounds"}, {"op": "grid", "id": "seq"}]
+    )
+    _, _, w, h = results[0]["bounds"]["seq"]
+    g = results[1]
+    lead = g["cells"][1]
+    x0, y0 = lead[0][0], lead[0][1]
+    for j, c in enumerate(lead):
+        assert c[2] == c[3] == 28  # scale 1, square
+        assert c[0] == x0 + 28 * (j % 16) and c[1] == y0 + 28 * (j // 16)
+    # The lane takes 3 rows; the next lane starts under them.
+    assert g["cells"][2][0][1] == y0 + 3 * 28
+    assert g["labels"][1][3] == 3 * 28
+    # Natural size: 16 columns wide, 1 + 3 + 1 rows tall.
+    kick_x = g["cells"][0][0][0]
+    assert g["cells"][0][15][0] + 28 == kick_x + 16 * 28
+    assert h - (5 * 28 + 16) == pytest.approx(
+        _script(tmp_path, _proj(tmp_path, KICK), [{"op": "bounds"}])[0][0]["bounds"][
+            "seq"
+        ][3]
+        - (28 + 16)
+    )
+    assert w == pytest.approx(16 + 76 + 16 * 28)
+
+
+def test_clicks_reach_wrapped_steps_and_not_past_the_end(tmp_path):
+    proj = _proj(tmp_path, KICK, LEAD, PERC)
+    g, _ = _grid(tmp_path, proj)
+    lead = g["cells"][1]
+    g2, _ = _grid(tmp_path, proj, [_click(lead[20])])
+    assert not g2["on"][1][20] and sum(g2["on"][1]) == 39
+    # Row 3 holds steps 33-40; its column 10 would be step 43.
+    x = lead[32][0] + 28 * 10 + 14
+    y = lead[32][1] + 14
+    results, saved = _script(
+        tmp_path,
+        proj,
+        [{"op": "bounds"}, {"op": "click", "x": x, "y": y}, {"op": "bounds"}],
+    )
+    assert _lanes(saved)[1]["cells"] == "x" * 40
+    assert results[0]["bounds"] == results[2]["bounds"]
+
+
+def test_up_and_down_move_through_wrapped_rows(tmp_path):
+    proj = _proj(tmp_path, KICK, LEAD, PERC)
+
+    def cursor(*keys):
+        results, _ = _script(
+            tmp_path,
+            proj,
+            [*_grid_keys(*keys), {"op": "grid", "id": "seq"}],
+        )
+        return results[-1]["cursor"].split(", on")[0].split(", off")[0]
+
+    assert cursor("cursor down") == "lead, step 1"
+    assert cursor("cursor down", "cursor down", "cursor right") == "lead, step 18"
+    # Down from the last row goes to the next lane, same column.
+    assert cursor(*["cursor down"] * 3, "cursor right", "cursor down") == "perc, step 2"
+    assert cursor(*["cursor down"] * 4) == "perc, step 1"
+    # Up from perc lands in lead's last row, same column.
+    assert cursor(*["cursor down"] * 4, "cursor right", "cursor up") == "lead, step 34"
+    assert cursor(*["cursor down"] * 4, "cursor up", "cursor up") == "lead, step 17"
+
+
+def test_a_drag_erases_across_a_row_break(tmp_path):
+    proj = _proj(tmp_path, KICK, LEAD)
+    g, _ = _grid(tmp_path, proj)
+    lead = g["cells"][1]
+    drag = {"op": "drag", "from": _centre(lead[14]), "to": _centre(lead[18])}
+    g2, _ = _grid(tmp_path, proj, [drag])
+    assert _cells(g2["on"][1]) == "x" * 14 + "." * 5 + "x" * 21

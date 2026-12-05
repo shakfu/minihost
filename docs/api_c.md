@@ -365,6 +365,22 @@ The general DAG executor (Python `PluginGraph`) lives in `minihost_graph_v2.h` a
 
 ---
 
+## Sequencer Functions (minihost_sequencer.h)
+
+Note generation for the `sequencer` and `step_sequencer` project nodes (ABI 2.12.0). Each step's on/off, note and velocity are hashed from `(seed, step)`, so any sample range can be generated on its own. No function allocates or locks; all are safe on the audio thread. Python reaches it through `load_project` / `render_project`.
+
+| Function | Description |
+|----------|-------------|
+| `mh_sequencer_params_default` | Fill an `MH_SequencerParams` with the defaults (16 steps of 1/16, C3 minor, random rhythm) |
+| `mh_sequencer_clamp` | Clamp every field to its range; non-finite values and unknown modes take their defaults |
+| `mh_sequencer_step` | The step at an absolute index: `on`, `note`, `velocity` |
+| `mh_sequencer_events` | One lane's note-ons and note-offs in a sample range, in time order. Returns the total; a total above `capacity` means split the range and call again |
+| `mh_sequencer_lanes_events` | Several lanes merged in time order, note-offs first at one sample. Applies `mute` and `solo` |
+
+`MH_SequencerParams` holds the rhythm mode (`random`, `euclidean`, `steps`), the pitch mode (`scale`, `fixed`, `steps`), per-step `cells`, `cell_velocity` and `cell_note` (up to `MH_SEQUENCER_MAX_STEPS` = 64), and `mute` / `solo`.
+
+---
+
 ## Plugin Discovery and the Scan Cache (minihost.h)
 
 | Function | Description |

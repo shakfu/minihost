@@ -1,6 +1,7 @@
 // minihost_sequencer.h
-// Note generation for the `sequencer` project node, shared by the desktop
-// app and the Python renderer so both produce the same notes.
+// Note generation for the `sequencer` and `step_sequencer` project nodes,
+// shared by the desktop app and the Python renderer so both produce the
+// same notes.
 //
 // Each step's on/off decision, note and velocity is hashed from
 // (seed, step), so any sample range can be generated on its own: live
@@ -86,8 +87,8 @@ void mh_sequencer_clamp(MH_SequencerParams* p);
 MH_SequencerStep mh_sequencer_step(const MH_SequencerParams* p, int64_t step);
 
 // Note-ons and note-offs at absolute transport samples [s0, s1), none if
-// `mute` is set (`solo` is ignored), in time order, a note-off before a note-on at one sample, so a repeated note
-// retriggers. Every note lasts at least one sample.
+// `mute` is set (`solo` is ignored), in time order, a note-off before a
+// note-on at one sample, so a repeated note retriggers. Every note lasts at least one sample.
 // sample_offset is relative to s0. Writes at most `capacity` events and
 // returns the total; if it exceeds `capacity`, split the range and call
 // again. Fields of *p are clamped on a copy first.

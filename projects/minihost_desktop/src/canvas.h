@@ -644,6 +644,8 @@ private:
     float gridNaturalWidth(const NodeLayout& n) const;   // the node at scale 1
     juce::Rectangle<float> gridLabel(const NodeLayout& n, int lane) const;
     juce::Rectangle<float> gridCell(const NodeLayout& n, int lane, int step) const;
+    // The step of `lane` under `p`; -1 if none, or with `clamp` the nearest.
+    int gridStepAt(const NodeLayout& n, int lane, juce::Point<float> p, bool clamp) const;
     // The M and S toggles at the right of a lane's label.
     juce::Rectangle<float> gridToggle(const NodeLayout& n, int lane, bool solo) const;
     void toggleLaneFlag(const juce::String& id, int lane, bool solo);

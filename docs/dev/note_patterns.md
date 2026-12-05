@@ -32,7 +32,7 @@ give a fixed voicing), a piano roll, a timeline, recording.
 ## Current state
 
 - `sequencer` (one lane) generates notes from a seed. Its generator is
-  in libminihost (`minihost_sequencer.h`, C ABI 2.12.0, unreleased); the
+  in libminihost (`minihost_sequencer.h`, C ABI 2.12.0, minihost 0.13.0); the
   desktop app and `project.py` call it. Rhythm modes: `random`,
   `euclidean`, `steps`. Pitch modes: `scale`, `fixed`, `steps`.
 - The C graph has no tempo. A MIDI source compiles to an
@@ -133,6 +133,10 @@ one cell per step, drawn from `mh_sequencer_step`.
   takes whichever of width or height moved more. Adding a lane adds a
   row. A lane with fewer steps than the longest ends early, so a step
   is the same size in every lane.
+- A lane wraps every 16 steps: 40 steps take 3 rows, labelled 17-32 and
+  33-40, and a line separates wrapped lanes. Up/Down move through a
+  lane's rows, then to the next lane in the same column. Wrapping was
+  chosen over pages: every step stays visible at a readable size.
 - While a Shift+drag runs, the value shows above the cell.
 - Shift+drag picks note or velocity by its first 3 pixels and keeps it.
 - Earlier layouts, removed (2026-12-05): bar height as velocity with

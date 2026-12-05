@@ -270,7 +270,7 @@ __all__ = [
     "MH_API_VERSION_NUMBER",
     "MH_API_VERSION_STRING",
 ]
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 
 # Cleanly stop the native plugin thread at interpreter exit. Without this, a
