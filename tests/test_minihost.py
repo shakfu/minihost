@@ -1121,6 +1121,27 @@ class TestMidiFile:
         finally:
             os.unlink(temp_path)
 
+    def test_midifile_save_sorts_events_added_out_of_order(self, tmp_path):
+        # Unsorted, write() emitted a negative delta and a corrupt file.
+        # Same-tick events keep the order they were added in.
+        mf = minihost.MidiFile()
+        mf.add_note_on(0, 480, 0, 64, 90)
+        mf.add_note_on(0, 0, 0, 60, 100)
+        mf.add_control_change(0, 0, 0, 7, 99)
+        mf.add_sysex(0, 240, b"\xf0\x7e\xf7")
+        path = tmp_path / "unsorted.mid"
+        assert mf.save(str(path))
+
+        loaded = minihost.MidiFile()
+        assert loaded.load(str(path))
+        got = [(e["tick"], e["type"]) for e in loaded.get_events(0)]
+        assert [g for g in got if g[1] != "meta"] == [
+            (0, "note_on"),
+            (0, "control_change"),
+            (240, "sysex"),
+            (480, "note_on"),
+        ]
+
     def test_midifile_ticks_per_quarter(self):
         """Test setting ticks per quarter note."""
         mf = minihost.MidiFile()

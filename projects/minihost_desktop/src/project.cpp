@@ -21,9 +21,11 @@
 namespace minihost_desktop::project {
 
 bool readMidiFileEvents(const juce::File& midi_file, double sample_rate,
-                        std::vector<MH_MidiEvent>& out)
+                        std::vector<MH_MidiEvent>& out,
+                        std::vector<std::vector<unsigned char>>* sysex)
 {
     out.clear();
+    if (sysex) sysex->clear();
     smf::MidiFile mf;
     if (! mf.read(midi_file.getFullPathName().toStdString()))
         return false;
@@ -41,12 +43,21 @@ bool readMidiFileEvents(const juce::File& midi_file, double sample_rate,
             auto& ev = track[i];
             if (ev.size() < 1) continue;
             const int status = ev[0];
-            // Keep channel-voice messages (0x80..0xEF); drop meta / sysex /
+            // Truncate to match Python's int(seconds * sample_rate).
+            const int offset = (int) (ev.seconds * sample_rate);
+            // A complete SysEx message, as Python's MidiFile reads it.
+            if (status == 0xF0 && sysex && ev.size() >= 2 && ev[ev.size() - 1] == 0xF7
+                && sysex->size() < (size_t) MH_SYSEX_MAX_MESSAGES)
+            {
+                timed.push_back({ ev.tick, mh_sysex_event(offset, (int) sysex->size()) });
+                sysex->emplace_back(ev.begin(), ev.end());
+                continue;
+            }
+            // Keep channel-voice messages (0x80..0xEF); drop meta / other
             // system (0xF0..0xFF) and running-status stragglers.
             if ((status & 0x80) == 0 || (status & 0xF0) == 0xF0) continue;
             MH_MidiEvent e{};
-            // Truncate to match Python's int(seconds * sample_rate).
-            e.sample_offset = (int) (ev.seconds * sample_rate);
+            e.sample_offset = offset;
             e.status = (unsigned char) status;
             e.data1  = ev.size() > 1 ? (unsigned char) ev[1] : 0;
             e.data2  = ev.size() > 2 ? (unsigned char) ev[2] : 0;
@@ -493,11 +504,28 @@ void LoadedProject::stageMidiClocks(MH_PluginGraph* g_handle,
     }
 }
 
+void LoadedProject::stageSysEx(const FileMidiInput& fmi, MH_MidiEvent* begin,
+                               MH_MidiEvent* end) const
+{
+    for (MH_MidiEvent* e = begin; e != end; ++e)
+    {
+        const int file_index = mh_sysex_event_index(e);
+        if (file_index < 0) continue;
+        const auto& msg = fmi.sysex[(size_t) file_index];
+        const int index = mh_sysex_pool_add(sysex_pool, msg.data(), (int) msg.size());
+        if (index < 0)
+            e->status = 0;
+        else
+            *e = mh_sysex_event(e->sample_offset, index);
+    }
+}
+
 LoadedProject::~LoadedProject()
 {
     // Destroy the graph first so its plugin-node references release
     // before the underlying MH_Plugin* instances get mh_close'd.
     graph.reset();
+    mh_sysex_pool_free(sysex_pool);
     for (MH_Plugin* p : plugins) if (p) mh_close(p);
     plugins.clear();
 }
@@ -1058,6 +1086,20 @@ std::unique_ptr<LoadedProject> loadProject(ProjectDocument document)
     }
     for (const auto& [id, node] : id_to_node) loaded->node_ids[id] = node;
 
+    // Room for every file message at once plus plugin output, so a block
+    // never runs out short of a file that is all SysEx at one instant.
+    {
+        size_t messages = 256, bytes = 64 * 1024;
+        for (const auto& fmi : loaded->file_midi_inputs)
+            for (const auto& m : fmi.sysex) { ++messages; bytes += m.size(); }
+        loaded->sysex_pool = mh_sysex_pool_create(
+            (int) std::min<size_t>(messages, MH_SYSEX_MAX_MESSAGES),
+            (int) std::min<size_t>(bytes, 64u * 1024 * 1024));
+        if (loaded->sysex_pool == nullptr)
+            throwErr("out of memory for the SysEx pool");
+        mh_graph_set_sysex_pool(g.handle(), loaded->sysex_pool);
+    }
+
     for (const auto& e : doc.edges)
     {
         auto src_it = id_to_node.find(e.src.toStdString());
@@ -1377,6 +1419,7 @@ bool renderProject(LoadedProject& proj,
         // re-staged every block; the graph clears pending events after each
         // render_block.
         const int block_end = frame + n;
+        mh_sysex_pool_clear(proj.sysex_pool);
         for (size_t mi = 0; mi < proj.file_midi_inputs.size(); ++mi)
         {
             auto& fmi = proj.file_midi_inputs[mi];
@@ -1391,6 +1434,10 @@ bool renderProject(LoadedProject& proj,
                 block_midi.push_back(e);
                 ++cur;
             }
+            proj.stageSysEx(fmi, block_midi.data(), block_midi.data() + block_midi.size());
+            block_midi.erase(std::remove_if(block_midi.begin(), block_midi.end(),
+                                            [](const MH_MidiEvent& e) { return e.status == 0; }),
+                             block_midi.end());
             mh_graph_set_midi_input_events(
                 proj.graph->handle(), fmi.node_id,
                 block_midi.empty() ? nullptr : block_midi.data(),

@@ -121,6 +121,12 @@ native-tests:
 		-Iprojects/libminihost tests/native/chain_midi_bounds.cpp \
 		projects/libminihost/minihost_chain.cpp -o build/chain_midi_bounds
 	@./build/chain_midi_bounds
+	@$(CXX) -std=c++17 -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-Iprojects/libminihost -Iprojects/libminihost_audio tests/native/sysex.cpp \
+		projects/libminihost/minihost_sysex.cpp \
+		projects/libminihost_audio/sysex_ringbuffer.cpp -o build/sysex
+	@./build/sysex
 
 # The two native CLI binaries built in configurations the Release build in CI
 # does not exercise. Both use their own build dir so the Release build/ tree

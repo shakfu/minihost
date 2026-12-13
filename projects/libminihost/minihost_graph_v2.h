@@ -448,9 +448,18 @@ int mh_graph_get_midi_output_events(MH_PluginGraph* g, MH_NodeId node,
                                        int capacity,
                                        int* num_events_out);
 
+// The SysEx pool every plugin node uses (see MH_SysExPool in minihost.h);
+// NULL, the default, drops SysEx. The caller clears it before staging a
+// block's input events and reads output messages from it after
+// render_block. SysEx events pass MIDI processor and merge nodes unchanged.
+// Unlike chains and buses, a graph keeps the pool between calls, because
+// input is staged before render_block. It must outlive the attachment.
+int mh_graph_set_sysex_pool(MH_PluginGraph* g, MH_SysExPool* pool);
+
 // Events dropped this block at a MIDI_OUTPUT node or any MIDI node
 // upstream of it, plugins included, because a node held
-// MH_GRAPH_MIDI_OUTPUT_CAPACITY already.
+// MH_GRAPH_MIDI_OUTPUT_CAPACITY already, or SysEx a plugin could not
+// resolve or store (see mh_get_sysex_dropped).
 //
 // Same call window as mh_graph_get_midi_output_events. Returns 1 on
 // success, 0 if node is not a MIDI_OUTPUT or out of range.

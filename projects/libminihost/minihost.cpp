@@ -26,6 +26,7 @@
 #include <juce_events/juce_events.h>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -568,6 +569,8 @@ struct MH_Plugin
     // Output events the last mh_process_midi_io / mh_process_auto produced
     // past midi_out_capacity. Written and read on the audio thread.
     int midiOutDropped = 0;
+    // SysEx the last process call dropped; see mh_get_sysex_dropped.
+    int sysexDropped = 0;
 
     // Mutex for thread-safe access to plugin state from non-audio threads
     // Note: mh_process* functions do NOT lock (audio thread must not block)
@@ -777,6 +780,54 @@ static MidiMessage makeShortMidiMessage(unsigned char status,
     return MidiMessage(status, data1, data2);
 }
 
+// Add a caller's event to the plugin's MidiBuffer. A SysEx event is resolved
+// through the pool; one that cannot be is dropped and counted.
+static void addInputEvent(MH_Plugin* p, const MH_MidiEvent& ev, int pos,
+                          const MH_SysExPool* pool) noexcept
+{
+    if (ev.status == MH_MIDI_SYSEX)
+    {
+        const unsigned char* data = nullptr;
+        int len = 0;
+        if (pool && mh_sysex_pool_get(pool, mh_sysex_event_index(&ev), &data, &len))
+            p->midi.addEvent(data, len, pos);
+        else
+            ++p->sysexDropped;
+        return;
+    }
+    p->midi.addEvent(makeShortMidiMessage(ev.status, ev.data1, ev.data2), pos);
+}
+
+// Append one message from the plugin's MidiBuffer to the caller's array.
+// SysEx goes into the pool; without a pool or room in it, it is dropped.
+static void addOutputEvent(MH_Plugin* p, const MidiMessage& msg, int offset,
+                           MH_MidiEvent* out, int capacity, int& idx,
+                           MH_SysExPool* pool) noexcept
+{
+    const int size = msg.getRawDataSize();
+    if (size < 1) return;
+    if (idx >= capacity)
+    {
+        ++p->midiOutDropped;  // counted, not stored
+        return;
+    }
+    const auto* data = msg.getRawData();
+    if (data[0] == MH_MIDI_SYSEX)
+    {
+        const int index = pool ? mh_sysex_pool_add(pool, data, size) : -2;
+        if (index < 0)
+            ++p->sysexDropped;
+        else
+            out[idx++] = mh_sysex_event(offset, index);
+        return;
+    }
+    out[idx].sample_offset = offset;
+    out[idx].status = data[0];
+    out[idx].data1 = size > 1 ? data[1] : 0;
+    out[idx].data2 = size > 2 ? data[2] : 0;
+    ++idx;
+}
+
 // Every float process entry point but mh_process_auto. A NULL sidechain_in
 // feeds the sidechain silence.
 static int processBlockImpl(MH_Plugin* p,
@@ -788,10 +839,12 @@ static int processBlockImpl(MH_Plugin* p,
                             int num_midi_in,
                             MH_MidiEvent* midi_out,
                             int midi_out_capacity,
-                            int* num_midi_out)
+                            int* num_midi_out,
+                            MH_SysExPool* pool)
 {
     if (!p || !p->inst) return 0;
     if (nframes < 0 || nframes > p->maxBlockSize) return 0;
+    p->sysexDropped = 0;
 
     auto& buf = p->processBuf;
     const int totalCh = buf.getNumChannels();
@@ -834,8 +887,7 @@ static int processBlockImpl(MH_Plugin* p,
         for (int i = 0; i < num_midi_in; ++i)
         {
             const auto& ev = midi_in[i];
-            int samplePos = jlimit(0, nframes - 1, ev.sample_offset);
-            p->midi.addEvent(makeShortMidiMessage(ev.status, ev.data1, ev.data2), samplePos);
+            addInputEvent(p, ev, jlimit(0, nframes - 1, ev.sample_offset), pool);
         }
     }
 
@@ -857,23 +909,8 @@ static int processBlockImpl(MH_Plugin* p,
     {
         int outIdx = 0;
         for (const auto metadata : p->midi)
-        {
-            auto msg = metadata.getMessage();
-            if (msg.getRawDataSize() >= 1 && outIdx >= midi_out_capacity)
-            {
-                ++p->midiOutDropped;  // counted, not stored
-                continue;
-            }
-            if (msg.getRawDataSize() >= 1)
-            {
-                const auto* data = msg.getRawData();
-                midi_out[outIdx].sample_offset = metadata.samplePosition;
-                midi_out[outIdx].status = data[0];
-                midi_out[outIdx].data1 = msg.getRawDataSize() > 1 ? data[1] : 0;
-                midi_out[outIdx].data2 = msg.getRawDataSize() > 2 ? data[2] : 0;
-                ++outIdx;
-            }
-        }
+            addOutputEvent(p, metadata.getMessage(), metadata.samplePosition,
+                           midi_out, midi_out_capacity, outIdx, pool);
         if (num_midi_out)
             *num_midi_out = outIdx;
     }
@@ -893,7 +930,8 @@ extern "C" int mh_process_midi_io(MH_Plugin* p,
 {
     return processBlockImpl(p, inputs, outputs, nullptr, nframes,
                             midi_in, num_midi_in,
-                            midi_out, midi_out_capacity, num_midi_out);
+                            midi_out, midi_out_capacity, num_midi_out,
+                            nullptr);
 }
 
 extern "C" int mh_process_midi(MH_Plugin* p,
@@ -1280,17 +1318,18 @@ extern "C" int mh_get_latency_samples_rt(MH_Plugin* p)
     return p->inst->getLatencySamples();
 }
 
-extern "C" int mh_process_auto(MH_Plugin* p,
-                               const float* const* inputs,
-                               float* const* outputs,
-                               int nframes,
-                               const MH_MidiEvent* midi_in,
-                               int num_midi_in,
-                               MH_MidiEvent* midi_out,
-                               int midi_out_capacity,
-                               int* num_midi_out,
-                               const MH_ParamChange* param_changes,
-                               int num_param_changes)
+extern "C" int mh_process_auto_pool(MH_Plugin* p,
+                                    const float* const* inputs,
+                                    float* const* outputs,
+                                    int nframes,
+                                    const MH_MidiEvent* midi_in,
+                                    int num_midi_in,
+                                    MH_MidiEvent* midi_out,
+                                    int midi_out_capacity,
+                                    int* num_midi_out,
+                                    const MH_ParamChange* param_changes,
+                                    int num_param_changes,
+                                    MH_SysExPool* pool)
 {
     if (!p || !p->inst) return 0;
     if (nframes < 0 || nframes > p->maxBlockSize) return 0;
@@ -1300,13 +1339,14 @@ extern "C" int mh_process_auto(MH_Plugin* p,
         *num_midi_out = 0;
     int midi_out_idx = 0;
     p->midiOutDropped = 0;
+    p->sysexDropped = 0;
 
     // If no param changes, just use regular processing
     if (!param_changes || num_param_changes <= 0)
     {
-        return mh_process_midi_io(p, inputs, outputs, nframes,
-                                  midi_in, num_midi_in,
-                                  midi_out, midi_out_capacity, num_midi_out);
+        return processBlockImpl(p, inputs, outputs, nullptr, nframes,
+                                midi_in, num_midi_in,
+                                midi_out, midi_out_capacity, num_midi_out, pool);
     }
 
     // Process in chunks, applying parameter changes at the right sample positions
@@ -1377,8 +1417,7 @@ extern "C" int mh_process_auto(MH_Plugin* p,
                 break;
             if (at >= current_sample)
             {
-                int local_offset = at - current_sample;
-                p->midi.addEvent(makeShortMidiMessage(ev.status, ev.data1, ev.data2), local_offset);
+                addInputEvent(p, ev, at - current_sample, pool);
             }
             ++midi_idx;
         }
@@ -1398,23 +1437,9 @@ extern "C" int mh_process_auto(MH_Plugin* p,
         if (midi_out && midi_out_capacity > 0)
         {
             for (const auto metadata : p->midi)
-            {
-                auto msg = metadata.getMessage();
-                if (msg.getRawDataSize() >= 1 && midi_out_idx >= midi_out_capacity)
-                {
-                    ++p->midiOutDropped;
-                    continue;
-                }
-                if (msg.getRawDataSize() >= 1)
-                {
-                    const auto* data = msg.getRawData();
-                    midi_out[midi_out_idx].sample_offset = metadata.samplePosition + current_sample;
-                    midi_out[midi_out_idx].status = data[0];
-                    midi_out[midi_out_idx].data1 = msg.getRawDataSize() > 1 ? data[1] : 0;
-                    midi_out[midi_out_idx].data2 = msg.getRawDataSize() > 2 ? data[2] : 0;
-                    ++midi_out_idx;
-                }
-            }
+                addOutputEvent(p, metadata.getMessage(),
+                               metadata.samplePosition + current_sample,
+                               midi_out, midi_out_capacity, midi_out_idx, pool);
         }
 
         current_sample = chunk_end;
@@ -1432,10 +1457,51 @@ extern "C" int mh_process_auto(MH_Plugin* p,
     return 1;
 }
 
+extern "C" int mh_process_auto(MH_Plugin* p,
+                               const float* const* inputs,
+                               float* const* outputs,
+                               int nframes,
+                               const MH_MidiEvent* midi_in,
+                               int num_midi_in,
+                               MH_MidiEvent* midi_out,
+                               int midi_out_capacity,
+                               int* num_midi_out,
+                               const MH_ParamChange* param_changes,
+                               int num_param_changes)
+{
+    return mh_process_auto_pool(p, inputs, outputs, nframes, midi_in, num_midi_in,
+                                midi_out, midi_out_capacity, num_midi_out,
+                                param_changes, num_param_changes,
+                                nullptr);
+}
+
+extern "C" int mh_process_midi_io_pool(MH_Plugin* p,
+                                       const float* const* inputs,
+                                       float* const* outputs,
+                                       int nframes,
+                                       const MH_MidiEvent* midi_in,
+                                       int num_midi_in,
+                                       MH_MidiEvent* midi_out,
+                                       int midi_out_capacity,
+                                       int* num_midi_out,
+                                       MH_SysExPool* pool)
+{
+    return processBlockImpl(p, inputs, outputs, nullptr, nframes,
+                            midi_in, num_midi_in,
+                            midi_out, midi_out_capacity, num_midi_out, pool);
+}
+
 extern "C" int mh_get_midi_out_dropped(MH_Plugin* p)
 {
     return p ? p->midiOutDropped : 0;
 }
+
+extern "C" int mh_get_sysex_dropped(MH_Plugin* p)
+{
+    return p ? p->sysexDropped : 0;
+}
+
+
 
 extern "C" int mh_reset(MH_Plugin* p)
 {
@@ -2244,7 +2310,7 @@ extern "C" int mh_process_sidechain(MH_Plugin* p,
                                     int nframes)
 {
     return processBlockImpl(p, main_in, main_out, sidechain_in, nframes,
-                            nullptr, 0, nullptr, 0, nullptr);
+                            nullptr, 0, nullptr, 0, nullptr, nullptr);
 }
 
 extern "C" int mh_process_sidechain_midi_io(MH_Plugin* p,
@@ -2260,7 +2326,25 @@ extern "C" int mh_process_sidechain_midi_io(MH_Plugin* p,
 {
     return processBlockImpl(p, main_in, main_out, sidechain_in, nframes,
                             midi_in, num_midi_in,
-                            midi_out, midi_out_capacity, num_midi_out);
+                            midi_out, midi_out_capacity, num_midi_out,
+                            nullptr);
+}
+
+extern "C" int mh_process_sidechain_midi_io_pool(MH_Plugin* p,
+                                                 const float* const* main_in,
+                                                 float* const* main_out,
+                                                 const float* const* sidechain_in,
+                                                 int nframes,
+                                                 const MH_MidiEvent* midi_in,
+                                                 int num_midi_in,
+                                                 MH_MidiEvent* midi_out,
+                                                 int midi_out_capacity,
+                                                 int* num_midi_out,
+                                                 MH_SysExPool* pool)
+{
+    return processBlockImpl(p, main_in, main_out, sidechain_in, nframes,
+                            midi_in, num_midi_in,
+                            midi_out, midi_out_capacity, num_midi_out, pool);
 }
 
 extern "C" int mh_get_sidechain_channels(MH_Plugin* p)
@@ -2862,13 +2946,15 @@ extern "C" int mh_session_scan_directory(MH_Session* session,
 // Standard MIDI file reading
 // ---------------------------------------------------------------------------
 
-extern "C" int mh_midi_file_load(const char* path,
-                                  double sample_rate,
-                                  MH_MidiEvent** out_events,
-                                  int* out_count,
-                                  double* out_duration_seconds,
-                                  char* err_buf,
-                                  size_t err_buf_size)
+// out_pool NULL: SysEx is skipped (mh_midi_file_load).
+static int midiFileLoadImpl(const char* path,
+                            double sample_rate,
+                            MH_MidiEvent** out_events,
+                            int* out_count,
+                            double* out_duration_seconds,
+                            MH_SysExPool** out_pool,
+                            char* err_buf,
+                            size_t err_buf_size)
 {
     auto fail = [&](const char* msg) {
         if (err_buf && err_buf_size) std::snprintf(err_buf, err_buf_size, "%s", msg);
@@ -2878,6 +2964,7 @@ extern "C" int mh_midi_file_load(const char* path,
     if (out_events) *out_events = nullptr;
     if (out_count) *out_count = 0;
     if (out_duration_seconds) *out_duration_seconds = 0.0;
+    if (out_pool) *out_pool = nullptr;
 
     if (path == nullptr || out_events == nullptr || out_count == nullptr)
         return fail("path, out_events and out_count are required");
@@ -2910,6 +2997,9 @@ extern "C" int mh_midi_file_load(const char* path,
     std::vector<MH_MidiEvent> events;
     events.reserve(static_cast<size_t>(merged.getNumEvents()));
     double last_seconds = 0.0;
+    // SysEx bodies in file order; event i's index is its position here.
+    std::vector<const MidiMessage*> sysex;
+    size_t sysex_bytes = 0;
 
     for (int i = 0; i < merged.getNumEvents(); ++i)
     {
@@ -2924,8 +3014,23 @@ extern "C" int mh_midi_file_load(const char* path,
         const int size = message.getRawDataSize();
         if (size < 1) continue;
 
+        const int offset = static_cast<int>(seconds * sample_rate);
+        // A SysEx message would otherwise become a truncated 3-byte event.
+        // An F7 escape packet (a SysEx continuation) is not supported.
+        if (data[0] == 0xF0 || data[0] == 0xF7)
+        {
+            if (out_pool == nullptr || data[0] == 0xF7)
+                continue;
+            if ((int) sysex.size() >= MH_SYSEX_MAX_MESSAGES)
+                return fail("MIDI file has more SysEx messages than a pool holds");
+            events.push_back(mh_sysex_event(offset, (int) sysex.size()));
+            sysex.push_back(&message);
+            sysex_bytes += (size_t) size;
+            continue;
+        }
+
         MH_MidiEvent ev;
-        ev.sample_offset = static_cast<int>(seconds * sample_rate);
+        ev.sample_offset = offset;
         ev.status = data[0];
         ev.data1 = size > 1 ? data[1] : 0;
         ev.data2 = size > 2 ? data[2] : 0;
@@ -2937,15 +3042,67 @@ extern "C" int mh_midi_file_load(const char* path,
     if (events.empty())
         return 1;   // parsed fine, nothing playable in it
 
+    MH_SysExPool* pool = nullptr;
+    if (! sysex.empty())
+    {
+        pool = mh_sysex_pool_create((int) sysex.size(),
+                                    (int) std::min<size_t>(sysex_bytes, INT_MAX));
+        if (pool == nullptr)
+            return fail("out of memory");
+        for (const auto* m : sysex)
+        {
+            if (mh_sysex_pool_add(pool, m->getRawData(), m->getRawDataSize()) < 0)
+            {
+                mh_sysex_pool_free(pool);
+                return fail("MIDI file has a malformed SysEx message");
+            }
+        }
+    }
+
     auto* buffer = static_cast<MH_MidiEvent*>(
         std::malloc(sizeof(MH_MidiEvent) * events.size()));
     if (buffer == nullptr)
+    {
+        mh_sysex_pool_free(pool);
         return fail("out of memory");
+    }
 
     std::memcpy(buffer, events.data(), sizeof(MH_MidiEvent) * events.size());
     *out_events = buffer;
     *out_count = static_cast<int>(events.size());
+    if (out_pool) *out_pool = pool;
     return 1;
+}
+
+extern "C" int mh_midi_file_load(const char* path,
+                                  double sample_rate,
+                                  MH_MidiEvent** out_events,
+                                  int* out_count,
+                                  double* out_duration_seconds,
+                                  char* err_buf,
+                                  size_t err_buf_size)
+{
+    return midiFileLoadImpl(path, sample_rate, out_events, out_count,
+                            out_duration_seconds, nullptr, err_buf, err_buf_size);
+}
+
+extern "C" int mh_midi_file_load_sysex(const char* path,
+                                        double sample_rate,
+                                        MH_MidiEvent** out_events,
+                                        int* out_count,
+                                        double* out_duration_seconds,
+                                        MH_SysExPool** out_pool,
+                                        char* err_buf,
+                                        size_t err_buf_size)
+{
+    if (out_pool == nullptr)
+    {
+        if (err_buf && err_buf_size)
+            std::snprintf(err_buf, err_buf_size, "%s", "out_pool is required");
+        return 0;
+    }
+    return midiFileLoadImpl(path, sample_rate, out_events, out_count,
+                            out_duration_seconds, out_pool, err_buf, err_buf_size);
 }
 
 extern "C" void mh_midi_file_free(MH_MidiEvent* events)

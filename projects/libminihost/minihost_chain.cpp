@@ -365,6 +365,24 @@ int mh_chain_process_midi_io(MH_PluginChain* chain,
                              int midi_out_capacity,
                              int* num_midi_out)
 {
+    return mh_chain_process_midi_io_pool(
+        chain, inputs, outputs, nframes, midi_in, num_midi_in,
+        midi_out, midi_out_capacity, num_midi_out,
+        nullptr);
+}
+
+
+int mh_chain_process_midi_io_pool(MH_PluginChain* chain,
+                                  const float* const* inputs,
+                                  float* const* outputs,
+                                  int nframes,
+                                  const MH_MidiEvent* midi_in,
+                                  int num_midi_in,
+                                  MH_MidiEvent* midi_out,
+                                  int midi_out_capacity,
+                                  int* num_midi_out,
+                                  MH_SysExPool* pool)
+{
     if (chain == nullptr) return 0;
     if (nframes <= 0 || nframes > chain->max_block_size) return 0;
 
@@ -425,13 +443,15 @@ int mh_chain_process_midi_io(MH_PluginChain* chain,
             // the one being read this block stays intact.
             MH_MidiEvent* out_buf =
                 makes_midi ? chain->midi_stage[stage ^ 1].data() : nullptr;
-            result = mh_process_midi_io(chain->plugins[i],
-                                        in_ptrs, out_ptrs, nframes,
-                                        takes_midi ? stream : nullptr,
-                                        takes_midi ? stream_count : 0,
-                                        out_buf,
-                                        out_buf ? kChainMidiStageCapacity : 0,
-                                        out_buf ? &produced : nullptr);
+            result = mh_process_midi_io_pool(chain->plugins[i],
+                                             in_ptrs, out_ptrs, nframes,
+                                             takes_midi ? stream : nullptr,
+                                             takes_midi ? stream_count : 0,
+                                             out_buf,
+                                             out_buf ? kChainMidiStageCapacity : 0,
+                                             out_buf ? &produced : nullptr,
+                                             pool);
+            chain->midiDropped += mh_get_sysex_dropped(chain->plugins[i]);
         }
         else
         {
@@ -553,6 +573,26 @@ int mh_chain_process_auto(MH_PluginChain* chain,
                            const MH_ChainParamChange* param_changes,
                            int num_param_changes)
 {
+    return mh_chain_process_auto_pool(
+        chain, inputs, outputs, nframes, midi_in, num_midi_in,
+        midi_out, midi_out_capacity, num_midi_out,
+        param_changes, num_param_changes,
+        nullptr);
+}
+
+int mh_chain_process_auto_pool(MH_PluginChain* chain,
+                               const float* const* inputs,
+                               float* const* outputs,
+                               int nframes,
+                               const MH_MidiEvent* midi_in,
+                               int num_midi_in,
+                               MH_MidiEvent* midi_out,
+                               int midi_out_capacity,
+                               int* num_midi_out,
+                               const MH_ChainParamChange* param_changes,
+                               int num_param_changes,
+                               MH_SysExPool* pool)
+{
     if (chain == nullptr) return 0;
     if (nframes <= 0 || nframes > chain->max_block_size) return 0;
 
@@ -563,9 +603,10 @@ int mh_chain_process_auto(MH_PluginChain* chain,
     // Fast path: no param changes, delegate directly
     if (!param_changes || num_param_changes <= 0)
     {
-        return mh_chain_process_midi_io(chain, inputs, outputs, nframes,
-                                         midi_in, num_midi_in,
-                                         midi_out, midi_out_capacity, num_midi_out);
+        return mh_chain_process_midi_io_pool(chain, inputs, outputs, nframes,
+                                             midi_in, num_midi_in,
+                                             midi_out, midi_out_capacity,
+                                             num_midi_out, pool);
     }
 
     int midi_out_idx = 0;
@@ -663,7 +704,7 @@ int mh_chain_process_auto(MH_PluginChain* chain,
         auto& chunk_midi_out = chain->autoChunkMidiOut;
         int chunk_num_midi_out = 0;
 
-        int result = mh_chain_process_midi_io(
+        int result = mh_chain_process_midi_io_pool(
             chain,
             chunk_in_table,
             chunk_out_table,
@@ -672,7 +713,8 @@ int mh_chain_process_auto(MH_PluginChain* chain,
             static_cast<int>(chunk_midi.size()),
             midi_out ? chunk_midi_out.data() : nullptr,
             midi_out ? static_cast<int>(chunk_midi_out.size()) : 0,
-            midi_out ? &chunk_num_midi_out : nullptr);
+            midi_out ? &chunk_num_midi_out : nullptr,
+            pool);
 
         if (!result) return 0;
         dropped += chain->midiDropped;

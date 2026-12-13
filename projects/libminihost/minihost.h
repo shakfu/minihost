@@ -81,6 +81,14 @@ extern "C" {
 #endif
 
 // API version components. Bump per the policy described above.
+// 2.13.0: SysEx support -- MH_SysExPool (mh_sysex_pool_*), the *_pool
+//   process variants (mh_process_midi_io_pool, mh_process_sidechain_midi_io_pool,
+//   mh_process_auto_pool, mh_chain_process_midi_io_pool,
+//   mh_chain_process_auto_pool, mh_bus_process_midi_io_pool),
+//   mh_graph_set_sysex_pool, mh_get_sysex_dropped and mh_midi_file_load_sysex. A plugin's SysEx
+//   output, and SysEx in a MIDI file, used to come out as a truncated
+//   3-byte event (F0 d1 d2) that the next plugin read as a malformed
+//   message; without a pool it is now dropped and counted.
 // 2.12.0: added mh_graph_add_delay and mh_graph_add_signal (MH_NODE_DELAY,
 //   MH_NODE_SIGNAL). A delay of at least max_block_size samples may close
 //   a cycle, so a graph can hold feedback loops. Added
@@ -160,7 +168,7 @@ extern "C" {
 //   mh_graph_* (parallel bus) -> mh_bus_* / MH_PluginGraph -> MH_PluginBus,
 //   and mh_graph_v2_* (DAG) -> mh_graph_* / MH_GraphV2 -> MH_PluginGraph.
 #define MH_API_VERSION_MAJOR 2
-#define MH_API_VERSION_MINOR 12
+#define MH_API_VERSION_MINOR 13
 #define MH_API_VERSION_PATCH 0
 
 // Single packed integer for compile-time comparison.
@@ -534,6 +542,97 @@ int mh_process_auto(MH_Plugin* p,
 // this plugin produced beyond midi_out_capacity, and so dropped. 0 when that
 // call passed no midi_out buffer. Call from the thread that processes.
 int mh_get_midi_out_dropped(MH_Plugin* p);
+
+// ---- System Exclusive -----------------------------------------------------
+//
+// MH_MidiEvent has room for three bytes, so a SysEx message lives in an
+// MH_SysExPool and the event refers to it: status MH_MIDI_SYSEX (0xF0), and
+// data1 | data2 << 8 is the message's index in the pool. The event keeps its
+// place among the short messages around it.
+//
+// A pool is an arena for one block: the caller clears it, adds input
+// messages, processes, and reads any output messages back by index. Every
+// plugin of a chain, bus or graph writes to the same pool, so events pass
+// between them unchanged. Indices are valid until the next clear.
+//
+// The pool is passed to each call of a *_pool process function. The
+// functions without it pass no pool: a plugin then ignores SysEx events in
+// and discards SysEx it emits; both are counted by mh_get_sysex_dropped.
+typedef struct MH_SysExPool MH_SysExPool;
+
+#define MH_MIDI_SYSEX 0xF0
+#define MH_SYSEX_MAX_MESSAGES 65536   // the 16-bit index
+#define MH_SYSEX_MAX_LEN 65535        // JUCE's MidiBuffer limit
+
+// Fixed capacity: never allocates after creation. max_messages is clamped
+// to [1, MH_SYSEX_MAX_MESSAGES]. Returns NULL if max_bytes < 2 or on OOM.
+MH_SysExPool* mh_sysex_pool_create(int max_messages, int max_bytes);
+void mh_sysex_pool_free(MH_SysExPool* pool);
+
+// The functions below are realtime-safe. A pool is not thread-safe: use it
+// from the thread that processes.
+void mh_sysex_pool_clear(MH_SysExPool* pool);
+
+// Copy a complete message into the pool: data[0] == 0xF0, data[len-1] ==
+// 0xF7, data bytes in between below 0x80, len <= MH_SYSEX_MAX_LEN.
+// Returns its index, -1 if the message is malformed, -2 if the pool is full.
+int mh_sysex_pool_add(MH_SysExPool* pool, const unsigned char* data, int len);
+
+// Borrowed pointer, valid until the next clear. Returns 0 for a bad index.
+int mh_sysex_pool_get(const MH_SysExPool* pool, int index,
+                      const unsigned char** data, int* len);
+int mh_sysex_pool_count(const MH_SysExPool* pool);
+
+// An event referring to pool message `index`; and the index an event refers
+// to, or -1 if it is not a SysEx event.
+MH_MidiEvent mh_sysex_event(int sample_offset, int index);
+int mh_sysex_event_index(const MH_MidiEvent* ev);
+
+// mh_process_midi_io, mh_process_sidechain_midi_io and mh_process_auto with
+// a SysEx pool for this call. NULL is the same as the plain function. A
+// per-call argument, not a pool attached to the plugin, so the plugin never
+// holds a pointer to a pool its caller has freed.
+int mh_process_midi_io_pool(MH_Plugin* p,
+                            const float* const* inputs,
+                            float* const* outputs,
+                            int nframes,
+                            const MH_MidiEvent* midi_in,
+                            int num_midi_in,
+                            MH_MidiEvent* midi_out,
+                            int midi_out_capacity,
+                            int* num_midi_out,
+                            MH_SysExPool* pool);
+
+int mh_process_sidechain_midi_io_pool(MH_Plugin* p,
+                                      const float* const* main_in,
+                                      float* const* main_out,
+                                      const float* const* sidechain_in,
+                                      int nframes,
+                                      const MH_MidiEvent* midi_in,
+                                      int num_midi_in,
+                                      MH_MidiEvent* midi_out,
+                                      int midi_out_capacity,
+                                      int* num_midi_out,
+                                      MH_SysExPool* pool);
+
+int mh_process_auto_pool(MH_Plugin* p,
+                         const float* const* inputs,
+                         float* const* outputs,
+                         int nframes,
+                         const MH_MidiEvent* midi_in,
+                         int num_midi_in,
+                         MH_MidiEvent* midi_out,
+                         int midi_out_capacity,
+                         int* num_midi_out,
+                         const MH_ParamChange* param_changes,
+                         int num_param_changes,
+                         MH_SysExPool* pool);
+
+// SysEx messages the last process call on this plugin dropped: input events
+// with no pool or a bad index, and output messages with no pool or no room
+// in it. Output events past midi_out_capacity are counted by
+// mh_get_midi_out_dropped instead. Call from the thread that processes.
+int mh_get_sysex_dropped(MH_Plugin* p);
 
 // Reset plugin internal state (clears delay lines, reverb tails, filter states)
 // Call between unrelated audio segments to avoid artifacts
@@ -982,8 +1081,8 @@ int mh_plugin_cache_match(const char* name, const char* format,
 // sample_offset measured in samples from the start of the file at
 // `sample_rate` -- the form the mh_process* entry points consume, so a
 // caller can slice it per block and feed an instrument. Tracks are
-// merged and the file's tempo map is applied; meta events are dropped,
-// having no MH_MidiEvent representation.
+// merged and the file's tempo map is applied; meta events and SysEx are
+// dropped (see mh_midi_file_load_sysex to keep SysEx).
 //
 // Note that sample_offset here is an absolute position in the render,
 // not the within-block offset the process functions expect. Rebase it
@@ -1003,6 +1102,20 @@ int mh_midi_file_load(const char* path,
 
 // Release an event array from mh_midi_file_load. NULL is a no-op.
 void mh_midi_file_free(MH_MidiEvent* events);
+
+// As mh_midi_file_load, but SysEx messages are kept: each is an
+// MH_MIDI_SYSEX event indexing *out_pool, a pool sized to the file's SysEx
+// (NULL if it has none; free with mh_sysex_pool_free). The pool spans the
+// whole file, so copy each message into the block's pool when slicing the
+// events into blocks. mh_midi_file_load skips SysEx.
+int mh_midi_file_load_sysex(const char* path,
+                            double sample_rate,
+                            MH_MidiEvent** out_events,
+                            int* out_count,
+                            double* out_duration_seconds,
+                            MH_SysExPool** out_pool,
+                            char* err_buf,
+                            size_t err_buf_size);
 
 #ifdef __cplusplus
 }

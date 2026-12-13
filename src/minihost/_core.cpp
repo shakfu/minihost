@@ -324,17 +324,137 @@ static unsigned char midi_byte(int v, const char* name, int lo, int hi) {
     return (unsigned char) v;
 }
 
-// Parse a Python MIDI event tuple (sample_offset, status, data1, data2).
-static MH_MidiEvent parse_midi_event(nb::handle item) {
+// Owner of an MH_SysExPool for one wrapper, used on the Python thread only.
+// Input messages always fit: the pool grows, keeping indices, before a
+// process call. A plugin's output cannot grow it, so each call starts with
+// room for the input again, and at least kOutMessages / kOutBytes.
+class SysExBuffer {
+public:
+    static constexpr int kOutMessages = 256;
+    static constexpr int kOutBytes = 64 * 1024;
+
+    SysExBuffer() { pool_ = make(kOutMessages, kOutBytes); }
+    ~SysExBuffer() { mh_sysex_pool_free(pool_); }
+    SysExBuffer(const SysExBuffer&) = delete;
+    SysExBuffer& operator=(const SysExBuffer&) = delete;
+
+    MH_SysExPool* get() const { return pool_; }
+
+    void clear() {
+        mh_sysex_pool_clear(pool_);
+        used_ = 0;
+    }
+
+    // Add a message from Python; returns its index.
+    int add(nb::handle obj) {
+        if (nb::isinstance<nb::int_>(obj) || nb::isinstance<nb::str>(obj))
+            throw nb::type_error("SysEx data must be bytes-like");
+        nb::bytes b = nb::borrow<nb::bytes>(
+            nb::module_::import_("builtins").attr("bytes")(obj));
+        const auto* d = reinterpret_cast<const unsigned char*>(b.c_str());
+        const int len = (int) std::min<size_t>(b.size(), (size_t) INT_MAX);
+        if (len < 2 || d[0] != 0xF0 || d[len - 1] != 0xF7)
+            throw nb::value_error(
+                "SysEx data must start with 0xF0 and end with 0xF7");
+        if (len > MH_SYSEX_MAX_LEN)
+            throw nb::value_error("SysEx message longer than 65535 bytes");
+        ensure(1, len);
+        const int index = mh_sysex_pool_add(pool_, d, len);
+        if (index == -1)
+            throw nb::value_error("SysEx data bytes must be below 0x80");
+        if (index < 0)
+            throw std::runtime_error("more SysEx messages than a pool holds");
+        used_ += len;
+        return index;
+    }
+
+    // Room for the output of one process call: as much again as the input,
+    // so a plugin that echoes its SysEx fits, and never less than the
+    // default.
+    void reserve_output() {
+        ensure(std::max(kOutMessages, mh_sysex_pool_count(pool_)),
+               std::max(kOutBytes, used_));
+    }
+
+    // (sample_offset, bytes) for a SysEx event in this pool, else the
+    // 4-tuple. An index the pool does not hold cannot come from a plugin.
+    nb::tuple to_py(const MH_MidiEvent& e) const {
+        const unsigned char* d = nullptr;
+        int len = 0;
+        if (e.status == MH_MIDI_SYSEX
+            && mh_sysex_pool_get(pool_, mh_sysex_event_index(&e), &d, &len))
+            return nb::make_tuple(e.sample_offset,
+                                  nb::bytes(reinterpret_cast<const char*>(d), (size_t) len));
+        return nb::make_tuple(e.sample_offset, (int) e.status,
+                              (int) e.data1, (int) e.data2);
+    }
+
+private:
+    MH_SysExPool* pool_ = nullptr;
+    int messages_ = kOutMessages;
+    int bytes_ = kOutBytes;
+    int used_ = 0;  // bytes added since the last clear
+
+    static MH_SysExPool* make(int messages, int bytes) {
+        MH_SysExPool* p = mh_sysex_pool_create(messages, bytes);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+
+    // Grow, copying messages in order so indices stay valid.
+    void ensure(int messages, int bytes) {
+        const int count = mh_sysex_pool_count(pool_);
+        if (count + messages <= messages_ && used_ + bytes <= bytes_) return;
+        const int new_messages = std::min(MH_SYSEX_MAX_MESSAGES,
+                                          std::max(messages_ * 2, count + messages));
+        const long long want = std::max<long long>(2LL * bytes_, (long long) used_ + bytes);
+        const int new_bytes = (int) std::min<long long>(want, INT_MAX);
+        MH_SysExPool* grown = make(new_messages, new_bytes);
+        for (int i = 0; i < count; ++i) {
+            const unsigned char* d = nullptr;
+            int len = 0;
+            mh_sysex_pool_get(pool_, i, &d, &len);
+            mh_sysex_pool_add(grown, d, len);
+        }
+        mh_sysex_pool_free(pool_);
+        pool_ = grown;
+        messages_ = new_messages;
+        bytes_ = new_bytes;
+    }
+};
+
+// Parse a Python MIDI event: (sample_offset, status, data1, data2), or
+// (sample_offset, bytes) for SysEx when sysex is given.
+static MH_MidiEvent parse_midi_event(nb::handle item, SysExBuffer* sysex = nullptr) {
     const char* what = "MIDI event";
+    if (sysex && nb::isinstance<nb::tuple>(item) && nb::len(item) == 2) {
+        nb::tuple ev = nb::borrow<nb::tuple>(item);
+        const int offset = tuple_int(ev, 0, what, "sample_offset", 0, INT_MAX);
+        return mh_sysex_event(offset, sysex->add(ev[1]));
+    }
     nb::tuple ev = require_tuple(item, 4, what,
-                                 "(sample_offset, status, data1, data2)");
+                                 sysex ? "(sample_offset, status, data1, data2) "
+                                         "or (sample_offset, bytes)"
+                                       : "(sample_offset, status, data1, data2)");
     MH_MidiEvent e;
     e.sample_offset = tuple_int(ev, 0, what, "sample_offset", 0, INT_MAX);
     e.status = (unsigned char) tuple_int(ev, 1, what, "status", 0x80, 0xFF);
+    if (e.status == MH_MIDI_SYSEX)
+        throw nb::value_error(
+            "MIDI event: a SysEx event is (sample_offset, bytes), "
+            "not a status of 0xF0");
     e.data1 = (unsigned char) tuple_int(ev, 2, what, "data1", 0, 0x7F);
     e.data2 = (unsigned char) tuple_int(ev, 3, what, "data2", 0, 0x7F);
     return e;
+}
+
+// Parse a whole input list into a cleared pool, leaving room for output.
+static std::vector<MH_MidiEvent> parse_midi_block(nb::handle events, SysExBuffer& sysex) {
+    sysex.clear();
+    std::vector<MH_MidiEvent> out;
+    for (auto item : events) out.push_back(parse_midi_event(item, &sysex));
+    sysex.reserve_output();
+    return out;
 }
 
 // Parse (sample_offset, param_index, value) for a plugin with num_params
@@ -1032,11 +1152,7 @@ public:
         validate_process_shape(in_channels, out_channels, in_frames, out_frames,
                                info.num_input_ch, info.num_output_ch, max_block_size_);
 
-        // Convert MIDI input
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i) {
-            midi_events.push_back(parse_midi_event(midi_in[i]));
-        }
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
 
         // Set up channel pointers
         std::vector<const float*> in_ptrs(in_channels);
@@ -1060,9 +1176,10 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_process_midi_io(live(), in_ptrs.data(), out_ptrs.data(), in_frames,
-                                    midi_events.data(), static_cast<int>(midi_events.size()),
-                                    midi_out.data(), midi_out_capacity, &num_midi_out) != 0;
+            ok = mh_process_midi_io_pool(live(), in_ptrs.data(), out_ptrs.data(), in_frames,
+                                         midi_events.data(), static_cast<int>(midi_events.size()),
+                                         midi_out.data(), midi_out_capacity, &num_midi_out,
+                                         sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Process failed");
@@ -1072,12 +1189,7 @@ public:
         // Convert MIDI output to Python list
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(
-                midi_out[i].sample_offset,
-                midi_out[i].status,
-                midi_out[i].data1,
-                midi_out[i].data2
-            ));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return result;
     }
@@ -1097,11 +1209,7 @@ public:
         validate_process_shape(in_channels, out_channels, in_frames, out_frames,
                                info.num_input_ch, info.num_output_ch, max_block_size_);
 
-        // Convert MIDI input
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i) {
-            midi_events.push_back(parse_midi_event(midi_in[i]));
-        }
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
 
         // Convert param changes
         const int num_params = mh_get_num_params(live());
@@ -1134,10 +1242,11 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_process_auto(live(), in_ptrs.data(), out_ptrs.data(), in_frames,
-                                 midi_events.data(), static_cast<int>(midi_events.size()),
-                                 midi_out.data(), midi_out_capacity, &num_midi_out,
-                                 changes.data(), static_cast<int>(changes.size())) != 0;
+            ok = mh_process_auto_pool(live(), in_ptrs.data(), out_ptrs.data(), in_frames,
+                                      midi_events.data(), static_cast<int>(midi_events.size()),
+                                      midi_out.data(), midi_out_capacity, &num_midi_out,
+                                      changes.data(), static_cast<int>(changes.size()),
+                                      sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Process failed");
@@ -1147,12 +1256,7 @@ public:
         // Convert MIDI output to Python list
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(
-                midi_out[i].sample_offset,
-                midi_out[i].status,
-                midi_out[i].data1,
-                midi_out[i].data2
-            ));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return result;
     }
@@ -1242,10 +1346,7 @@ public:
         check_midi_capacity(midi_out_capacity);
         SidechainPtrs ptrs = sidechain_ptrs(main_in, main_out, sidechain_in);
 
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i) {
-            midi_events.push_back(parse_midi_event(midi_in[i]));
-        }
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
         std::vector<MH_MidiEvent> midi_out(midi_out_capacity);
         int num_midi_out = 0;
 
@@ -1254,11 +1355,12 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_process_sidechain_midi_io(
+            ok = mh_process_sidechain_midi_io_pool(
                      live(), ptrs.main_in.data(), ptrs.main_out.data(),
                      ptrs.sc.data(), ptrs.nframes,
                      midi_events.data(), static_cast<int>(midi_events.size()),
-                     midi_out.data(), midi_out_capacity, &num_midi_out) != 0;
+                     midi_out.data(), midi_out_capacity, &num_midi_out,
+                     sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Process with sidechain failed");
@@ -1267,8 +1369,7 @@ public:
 
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(midi_out[i].sample_offset, midi_out[i].status,
-                                         midi_out[i].data1, midi_out[i].data2));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return result;
     }
@@ -1564,6 +1665,8 @@ private:
     mutable std::mutex busy_;
     double sample_rate_;
     int max_block_size_;
+    // Passed to each process call; see parse_midi_block.
+    SysExBuffer sysex_;
 
     // Take ownership of plugin_ after a successful open, and pre-allocate
     // the callback queues so the audio-thread trampoline never has to
@@ -1855,11 +1958,7 @@ public:
                                mh_chain_get_num_output_channels(chain_),
                                mh_chain_get_max_block_size(chain_));
 
-        // Convert MIDI input
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i) {
-            midi_events.push_back(parse_midi_event(midi_in[i]));
-        }
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
 
         std::vector<const float*> in_ptrs(in_channels);
         std::vector<float*> out_ptrs(out_channels);
@@ -1882,9 +1981,10 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_chain_process_midi_io(chain_, in_ptrs.data(), out_ptrs.data(), in_frames,
-                                          midi_events.data(), static_cast<int>(midi_events.size()),
-                                          midi_out.data(), midi_out_capacity, &num_midi_out) != 0;
+            ok = mh_chain_process_midi_io_pool(chain_, in_ptrs.data(), out_ptrs.data(), in_frames,
+                                               midi_events.data(), static_cast<int>(midi_events.size()),
+                                               midi_out.data(), midi_out_capacity, &num_midi_out,
+                                               sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Chain process failed");
@@ -1894,12 +1994,7 @@ public:
         // Convert MIDI output to Python list
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(
-                midi_out[i].sample_offset,
-                midi_out[i].status,
-                midi_out[i].data1,
-                midi_out[i].data2
-            ));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return result;
     }
@@ -1936,11 +2031,7 @@ public:
                                mh_chain_get_num_output_channels(chain_),
                                mh_chain_get_max_block_size(chain_));
 
-        // Convert MIDI input
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i) {
-            midi_events.push_back(parse_midi_event(midi_in[i]));
-        }
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
 
         // Convert param changes (4-tuples: sample_offset, plugin_index, param_index, value)
         std::vector<int> num_params((size_t) mh_chain_get_num_plugins(chain_));
@@ -1975,10 +2066,11 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_chain_process_auto(chain_, in_ptrs.data(), out_ptrs.data(), in_frames,
-                                       midi_events.data(), static_cast<int>(midi_events.size()),
-                                       midi_out.data(), midi_out_capacity, &num_midi_out,
-                                       changes.data(), static_cast<int>(changes.size())) != 0;
+            ok = mh_chain_process_auto_pool(chain_, in_ptrs.data(), out_ptrs.data(), in_frames,
+                                            midi_events.data(), static_cast<int>(midi_events.size()),
+                                            midi_out.data(), midi_out_capacity, &num_midi_out,
+                                            changes.data(), static_cast<int>(changes.size()),
+                                            sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Chain process_auto failed");
@@ -1988,12 +2080,7 @@ public:
         // Convert MIDI output to Python list
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(
-                midi_out[i].sample_offset,
-                midi_out[i].status,
-                midi_out[i].data1,
-                midi_out[i].data2
-            ));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return result;
     }
@@ -2002,6 +2089,7 @@ private:
     MH_PluginChain* chain_ = nullptr;  // handle_->c while open; nullptr after close
     ChainRef handle_;
     mutable std::mutex busy_;  // see Plugin::busy_
+    SysExBuffer sysex_;  // see Plugin::sysex_
     std::vector<Plugin*> plugin_refs_;  // Keep references to prevent plugins from being GC'd
     // The caller's list, holding the Plugin objects plugin_refs_ points at.
     // Reachable by the collector through tp_traverse above; see the note at
@@ -2178,9 +2266,7 @@ public:
                                mh_bus_get_num_output_channels(graph_),
                                mh_bus_get_max_block_size(graph_));
 
-        std::vector<MH_MidiEvent> midi_events;
-        for (size_t i = 0; i < nb::len(midi_in); ++i)
-            midi_events.push_back(parse_midi_event(midi_in[i]));
+        std::vector<MH_MidiEvent> midi_events = parse_midi_block(midi_in, sysex_);
 
         std::vector<const float*> in_ptrs(in_ch);
         std::vector<float*> out_ptrs(out_ch);
@@ -2202,11 +2288,11 @@ public:
         {
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
-            ok = mh_bus_process_midi_io(graph_, in_ptrs.data(), out_ptrs.data(),
-                                        in_fr, midi_events.data(),
-                                        static_cast<int>(midi_events.size()),
-                                        midi_out.data(), midi_out_capacity,
-                                        &num_midi_out, &overflow) != 0;
+            ok = mh_bus_process_midi_io_pool(graph_, in_ptrs.data(), out_ptrs.data(),
+                                             in_fr, midi_events.data(),
+                                             static_cast<int>(midi_events.size()),
+                                             midi_out.data(), midi_out_capacity,
+                                             &num_midi_out, &overflow, sysex_.get()) != 0;
         }
         if (!ok) {
             throw std::runtime_error("Bus process failed");
@@ -2215,18 +2301,14 @@ public:
 
         nb::list result;
         for (int i = 0; i < num_midi_out; ++i) {
-            result.append(nb::make_tuple(
-                midi_out[i].sample_offset,
-                midi_out[i].status,
-                midi_out[i].data1,
-                midi_out[i].data2
-            ));
+            result.append(sysex_.to_py(midi_out[i]));
         }
         return nb::make_tuple(result, overflow != 0);
     }
 
 private:
     MH_PluginBus* graph_ = nullptr;
+    SysExBuffer sysex_;  // see Plugin::sysex_
     std::vector<ChainRef> branch_handles_;  // native chains, alive while the bus is
     std::mutex busy_;  // see Plugin::busy_
     std::vector<PluginChain*> branch_refs_;  // keep branches alive
@@ -2523,11 +2605,21 @@ public:
     // The graph keeps a pointer into each scratch slot until the next
     // render_block. Parse into a local first, so a throw mid-parse cannot
     // leave that pointer on a freed or half-filled buffer.
-    static std::vector<MH_MidiEvent> parse_midi_list(nb::list events) {
+    std::vector<MH_MidiEvent> parse_midi_list(nb::list events) {
+        begin_block();
         std::vector<MH_MidiEvent> out;
-        for (auto item : events) out.push_back(parse_midi_event(item));
+        for (auto item : events) out.push_back(parse_midi_event(item, &sysex_));
         sort_by_offset(out);
         return out;
+    }
+
+    // The pool holds one block: the messages staged for the next render
+    // and, after it, the ones plugins emitted. The first staging call or
+    // render after a render starts the next block.
+    void begin_block() {
+        if (!sysex_rendered_) return;
+        sysex_.clear();
+        sysex_rendered_ = false;
     }
 
     void set_midi_input_events(int node_id, nb::list events) {
@@ -2584,12 +2676,7 @@ public:
                     MH_GRAPH_MIDI_OUTPUT_CAPACITY) < 0)
             throw nb::python_error();
         nb::list out;
-        for (const auto& e : buf) {
-            out.append(nb::make_tuple(e.sample_offset,
-                                       (int) e.status,
-                                       (int) e.data1,
-                                       (int) e.data2));
-        }
+        for (const auto& e : buf) out.append(sysex_.to_py(e));
         return out;
     }
 
@@ -2696,17 +2783,22 @@ public:
             out_top[i] = out_ptrs_per_node[i].data();
         }
 
+        begin_block();
+        sysex_.reserve_output();
         bool ok;
         {
             // Native render only; the pointer tables above were built from
             // Python lists and must not be touched without the GIL.
             nb::gil_scoped_release nogil;
             std::lock_guard<std::mutex> busy(busy_);
+            mh_graph_set_sysex_pool(graph_, sysex_.get());
             ok = mh_graph_render_block(graph_,
                                        in_top.data(),  num_in,
                                        out_top.data(), num_out,
                                        nframes) != 0;
+            mh_graph_set_sysex_pool(graph_, nullptr);
         }
+        sysex_rendered_ = true;
         if (!ok)
             throw std::runtime_error("render_block failed");
     }
@@ -2727,6 +2819,8 @@ private:
     // boundaries (the graph borrows pointers during render_block).
     std::unordered_map<int, std::vector<MH_ParamChange>> autos_scratch_;
     std::unordered_map<int, std::vector<MH_MidiEvent>>   midi_in_scratch_;
+    SysExBuffer sysex_;  // see begin_block
+    bool sysex_rendered_ = false;
 
     // See LiveEntry. Declared last on purpose.
     LiveEntry live_{ [this] { close(); } };
@@ -2931,12 +3025,28 @@ public:
 
     // Send MIDI event programmatically
     void send_midi(int status, int data1, int data2) {
+        if (status == MH_MIDI_SYSEX)
+            throw nb::value_error("send_midi cannot send SysEx; use send_sysex");
         if (!mh_audio_send_midi(device_,
                                 midi_byte(status, "status", 0x80, 0xFF),
                                 midi_byte(data1, "data1", 0, 0x7F),
                                 midi_byte(data2, "data2", 0, 0x7F))) {
             throw std::runtime_error("Failed to send MIDI (queue may be full)");
         }
+    }
+
+    void send_sysex(nb::bytes data) {
+        const auto* d = reinterpret_cast<const unsigned char*>(data.c_str());
+        const size_t n = data.size();
+        if (n < 2 || d[0] != 0xF0 || d[n - 1] != 0xF7)
+            throw nb::value_error("SysEx data must start with 0xF0 and end with 0xF7");
+        if (n > MH_SYSEX_MAX_LEN)
+            throw nb::value_error("SysEx message longer than 65535 bytes");
+        for (size_t i = 1; i + 1 < n; ++i)
+            if (d[i] >= 0x80)
+                throw nb::value_error("SysEx data bytes must be below 0x80");
+        if (!mh_audio_send_sysex(device_, d, (int) n))
+            throw std::runtime_error("Failed to send SysEx (queue may be full)");
     }
 
     // ---- host playhead ----
@@ -3339,6 +3449,13 @@ public:
     // Save to file
     bool save(const std::string& path) {
         check_path(path);
+        // An event added before a later one was written as a negative delta,
+        // corrupting the file. Numbering first keeps same-tick events in the
+        // caller's order; midifile's sort alone moves note-ons last.
+        if (file_.isAbsoluteTicks()) {
+            file_.markSequence();
+            file_.sortTracks();
+        }
         return file_.write(path);
     }
 
@@ -3445,6 +3562,23 @@ public:
         file_.addPitchBend(track, tick, channel, (value - 8192) / 8192.0);
     }
 
+    // Add a complete SysEx message, 0xF0 through 0xF7.
+    void add_sysex(int track, int tick, nb::bytes data) {
+        check_track(track);
+        check_range(tick, 0, INT_MAX, "tick");
+        const auto* d = reinterpret_cast<const unsigned char*>(data.c_str());
+        const size_t n = data.size();
+        if (n < 2 || d[0] != 0xF0 || d[n - 1] != 0xF7)
+            throw nb::value_error("SysEx data must start with 0xF0 and end with 0xF7");
+        for (size_t i = 1; i + 1 < n; ++i)
+            if (d[i] >= 0x80)
+                throw nb::value_error("SysEx data bytes must be below 0x80");
+        // midifile writes the length itself; makeSysExMessage would add a
+        // second one.
+        std::vector<unsigned char> bytes(d, d + n);
+        file_.addEvent(track, tick, bytes);
+    }
+
     // Get all events from a track as a list of dicts
     nb::list get_events(int track) const {
         nb::list events;
@@ -3487,6 +3621,10 @@ public:
             } else if (event.isTempo()) {
                 d["type"] = "tempo";
                 d["bpm"] = event.getTempoBPM();
+            } else if (event.size() >= 2 && event[0] == 0xF0) {
+                d["type"] = "sysex";
+                std::string raw(event.begin(), event.end());
+                d["data"] = nb::bytes(raw.data(), raw.size());
             } else if (event.isMeta()) {
                 d["type"] = "meta";
                 d["meta_type"] = static_cast<int>(event[1]);
@@ -5323,7 +5461,9 @@ NB_MODULE(_core, m) {
              nb::arg("node_id"),
              "Drain MIDI events that flowed into a MIDI_OUTPUT node "
              "during the most recent render_block. Returns a list of "
-             "(sample_offset, status, data1, data2) tuples.")
+             "(sample_offset, status, data1, data2) tuples, and "
+             "(sample_offset, bytes) for SysEx. Call it before staging the "
+             "next block: staging starts a new SysEx pool.")
         .def("compile", &PluginGraph::compile,
              "Validate topology, build the schedule, and allocate the "
              "per-node buffer pool. After compile, no further add_* / "
@@ -5473,6 +5613,10 @@ NB_MODULE(_core, m) {
              "Call from a single thread: the events go through a lock-free "
              "single-producer queue (separate from the one the MIDI input port "
              "feeds, so the two do not interfere). Raises if that queue is full.")
+        .def("send_sysex", &AudioDevice::send_sysex, nb::arg("data"),
+             "Send a SysEx message to the plugin: the complete message, 0xF0 "
+             "through 0xF7. Same single-thread rule as send_midi, on a queue of "
+             "its own. Raises if that queue is full.")
 
         // Host playhead
         .def("set_transport_enabled", &AudioDevice::set_transport_enabled,
@@ -5731,6 +5875,9 @@ NB_MODULE(_core, m) {
         .def("add_pitch_bend", &MidiFile::add_pitch_bend,
              nb::arg("track"), nb::arg("tick"), nb::arg("channel"), nb::arg("value"),
              "Add a pitch bend event (value: 0-16383, center=8192)")
+        .def("add_sysex", &MidiFile::add_sysex,
+             nb::arg("track"), nb::arg("tick"), nb::arg("data"),
+             "Add a SysEx message; data is the complete message, 0xF0 through 0xF7")
 
         // Reading events
         .def("get_events", &MidiFile::get_events,

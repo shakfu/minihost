@@ -175,7 +175,7 @@ Items the design doc lists as deferred. Surfaced here so they're not forgotten, 
 
 - [ ] **Sidechain input buses.** Blocked on a C ABI gap (see `docs/dev/graph.md` open questions).
 
-- [ ] **Out-of-process plugin hosting** for crash containment. Decide only if v1/v2 testing shows in-process crashes are routine; see the [crash-resilience decision](desktop_app.md#crash-resilience-decided).
+- [ ] **Out-of-process plugin hosting** for crash containment. Decide only if v1/v2 testing shows in-process crashes are routine; see the [crash-resilience decision](desktop_app.md#crash-resilience-decided). Design sketch: [out-of-process-hosting.md](out-of-process-hosting.md).
 
 - [ ] **Opt-in crash reporting.** No usage telemetry either way. This is the evidence that would justify (or not) out-of-process hosting.
 

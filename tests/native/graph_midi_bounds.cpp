@@ -89,6 +89,28 @@ int mh_process_auto(MH_Plugin* p, const float* const* in,
                               midi_out, midi_out_capacity, num_midi_out);
 }
 
+// The pool-taking variants chains and graphs call.
+int mh_process_midi_io_pool(MH_Plugin* p, const float* const* in,
+                            float* const* outputs, int nframes,
+                            const MH_MidiEvent* midi_in, int num_midi_in,
+                            MH_MidiEvent* midi_out, int midi_out_capacity,
+                            int* num_midi_out, MH_SysExPool*) {
+    return mh_process_midi_io(p, in, outputs, nframes, midi_in, num_midi_in,
+                              midi_out, midi_out_capacity, num_midi_out);
+}
+
+int mh_get_sysex_dropped(MH_Plugin*) { return 0; }
+
+int mh_process_auto_pool(MH_Plugin* p, const float* const* in,
+                         float* const* outputs, int nframes,
+                         const MH_MidiEvent* midi_in, int num_midi_in,
+                         MH_MidiEvent* midi_out, int midi_out_capacity,
+                         int* num_midi_out, const MH_ParamChange* c, int nc,
+                         MH_SysExPool*) {
+    return mh_process_auto(p, in, outputs, nframes, midi_in, num_midi_in,
+                           midi_out, midi_out_capacity, num_midi_out, c, nc);
+}
+
 } // extern "C"
 
 // ---------------------------------------------------------------- tests --

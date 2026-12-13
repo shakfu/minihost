@@ -403,9 +403,13 @@ class TestEventToMidiTuple:
         assert result == (0, 0xE0, 0x7F, 0x7F)
 
     def test_unknown_type_returns_none(self):
-        event = {"type": "sysex", "channel": 0}
+        event = {"type": "other", "status": 0xF4}
         result = _event_to_midi_tuple(event, 0)
         assert result is None
+
+    def test_sysex_becomes_an_offset_and_its_bytes(self):
+        event = {"type": "sysex", "data": b"\xf0\x7e\xf7"}
+        assert _event_to_midi_tuple(event, 9) == (9, b"\xf0\x7e\xf7")
 
     def test_default_channel(self):
         """Event without channel key should default to 0."""

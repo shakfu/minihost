@@ -55,7 +55,8 @@ typedef struct MH_MidiIn MH_MidiIn;
 typedef struct MH_MidiOut MH_MidiOut;
 
 // MIDI message callback (called from MIDI thread)
-// data: raw MIDI bytes, len: number of bytes (typically 1-3 for channel messages)
+// data: raw MIDI bytes, len: number of bytes (1-3 for channel messages; a
+// SysEx message arrives whole, 0xF0 through 0xF7)
 typedef void (*MH_MidiCallback)(const unsigned char* data, size_t len, void* user_data);
 
 // Open MIDI input port
@@ -104,6 +105,13 @@ typedef struct MH_MidiOutPump MH_MidiOutPump;
 // Neither `out` nor `ring` may be closed/freed until the pump is stopped.
 // Returns NULL on failure.
 MH_MidiOutPump* mh_midi_out_pump_start(MH_MidiOut* out, struct MH_MidiRingBuffer* ring);
+
+// As mh_midi_out_pump_start, also sending SysEx queued in `sysex` (NULL for
+// none). The producer pushes a SysEx record, then an MH_MIDI_SYSEX event into
+// `ring` to mark its place; the pump sends the record at the marker.
+struct MH_SysExRing;
+MH_MidiOutPump* mh_midi_out_pump_start_sysex(MH_MidiOut* out, struct MH_MidiRingBuffer* ring,
+                                             struct MH_SysExRing* sysex);
 
 // Stop the pump and join its thread. Events still in the ring are sent
 // before it exits. Safe no-op on NULL.

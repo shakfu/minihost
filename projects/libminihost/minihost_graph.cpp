@@ -4,6 +4,7 @@
 #include "minihost_graph.h"
 #include "minihost_chain.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -233,7 +234,8 @@ static int graph_process_impl(MH_PluginBus* graph,
                               MH_MidiEvent* midi_out,
                               int midi_out_capacity,
                               int* num_midi_out,
-                              int* midi_out_overflow)
+                              int* midi_out_overflow,
+                              MH_SysExPool* pool)
 {
     // Default the MIDI-out reports up front so every early return is sane.
     if (num_midi_out) *num_midi_out = 0;
@@ -285,11 +287,11 @@ static int graph_process_impl(MH_PluginBus* graph,
             int branch_cap =
                 collect_here ? (midi_out_capacity - total_midi_out) : 0;
             int branch_count = 0;
-            r = mh_chain_process_midi_io(graph->branches[b], inputs,
-                                         branch_out, nframes,
-                                         midi_in, num_midi_in,
-                                         branch_midi_out, branch_cap,
-                                         collect_here ? &branch_count : nullptr);
+            r = mh_chain_process_midi_io_pool(
+                    graph->branches[b], inputs, branch_out, nframes,
+                    midi_in, num_midi_in, branch_midi_out, branch_cap,
+                    collect_here ? &branch_count : nullptr,
+                    pool);
             if (collect_here)
             {
                 total_midi_out += branch_count;
@@ -359,7 +361,7 @@ int mh_bus_process(MH_PluginBus* graph,
                       int nframes)
 {
     return graph_process_impl(graph, inputs, outputs, nframes,
-                              nullptr, 0, nullptr, 0, nullptr, nullptr);
+                              nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr);
 }
 
 int mh_bus_process_midi(MH_PluginBus* graph,
@@ -371,7 +373,7 @@ int mh_bus_process_midi(MH_PluginBus* graph,
 {
     return graph_process_impl(graph, inputs, outputs, nframes,
                               midi_in, num_midi_in,
-                              nullptr, 0, nullptr, nullptr);
+                              nullptr, 0, nullptr, nullptr, nullptr);
 }
 
 int mh_bus_process_midi_io(MH_PluginBus* graph,
@@ -388,7 +390,25 @@ int mh_bus_process_midi_io(MH_PluginBus* graph,
     return graph_process_impl(graph, inputs, outputs, nframes,
                               midi_in, num_midi_in,
                               midi_out, midi_out_capacity,
-                              num_midi_out, midi_out_overflow);
+                              num_midi_out, midi_out_overflow, nullptr);
+}
+
+int mh_bus_process_midi_io_pool(MH_PluginBus* graph,
+                                const float* const* inputs,
+                                float* const* outputs,
+                                int nframes,
+                                const MH_MidiEvent* midi_in,
+                                int num_midi_in,
+                                MH_MidiEvent* midi_out,
+                                int midi_out_capacity,
+                                int* num_midi_out,
+                                int* midi_out_overflow,
+                                MH_SysExPool* pool)
+{
+    return graph_process_impl(graph, inputs, outputs, nframes,
+                              midi_in, num_midi_in,
+                              midi_out, midi_out_capacity,
+                              num_midi_out, midi_out_overflow, pool);
 }
 
 int mh_bus_get_num_input_channels(MH_PluginBus* graph)

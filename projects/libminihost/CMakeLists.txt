@@ -21,6 +21,7 @@ option(MINIHOST_BUILD_GUI_LIB
 set(_minihost_sources
     minihost.cpp
     minihost_chain.cpp
+    minihost_sysex.cpp
     minihost_graph.cpp
     minihost_graph_v2.cpp
     minihost_vstpreset.c

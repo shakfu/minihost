@@ -211,6 +211,9 @@ struct MH_PluginGraph {
     // node id. Same lifetime contract as pending_midi.
     struct PendingAuto { const MH_ParamChange* changes; int count; };
     std::vector<PendingAuto> pending_auto;
+
+    // SysEx pool every plugin node uses; see mh_graph_set_sysex_pool.
+    std::atomic<MH_SysExPool*> sysex_pool{ nullptr };
 };
 
 namespace {
@@ -1392,6 +1395,13 @@ extern "C" int mh_graph_get_midi_output_events(MH_PluginGraph* g, MH_NodeId node
     return 1;
 }
 
+extern "C" int mh_graph_set_sysex_pool(MH_PluginGraph* g, MH_SysExPool* pool)
+{
+    if (g == nullptr) return 0;
+    g->sysex_pool.store(pool, std::memory_order_release);
+    return 1;
+}
+
 extern "C" int mh_graph_get_midi_output_dropped(MH_PluginGraph* g,
                                                    MH_NodeId node,
                                                    int* dropped_out)
@@ -1604,24 +1614,23 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
             }
 
             const auto& autm = g->pending_auto[(size_t) id];
+            MH_SysExPool* pool = g->sysex_pool.load(std::memory_order_acquire);
             const auto t0 = std::chrono::steady_clock::now();
             int r;
             if (autm.count > 0)
-                r = mh_process_auto(
+                r = mh_process_auto_pool(
                         n.plugin, in_table, out_ptrs_raw, nframes,
                         midi_in_evts, midi_in_n,
                         midi_out_ptr, midi_out_cap,
                         capture_midi_out ? &midi_out_n : nullptr,
-                        autm.changes, autm.count);
-            else if (capture_midi_out)
-                r = mh_process_midi_io(n.plugin, in_table, out_ptrs_raw,
-                                       nframes,
-                                       midi_in_evts, midi_in_n,
-                                       midi_out_ptr, midi_out_cap,
-                                       &midi_out_n);
-            else if (midi_in_n > 0)
-                r = mh_process_midi(n.plugin, in_table, out_ptrs_raw,
-                                    nframes, midi_in_evts, midi_in_n);
+                        autm.changes, autm.count, pool);
+            else if (capture_midi_out || midi_in_n > 0)
+                r = mh_process_midi_io_pool(n.plugin, in_table, out_ptrs_raw,
+                                            nframes,
+                                            midi_in_evts, midi_in_n,
+                                            midi_out_ptr, midi_out_cap,
+                                            capture_midi_out ? &midi_out_n : nullptr,
+                                            pool);
             else
                 r = mh_process(n.plugin, in_table, out_ptrs_raw, nframes);
             g->node_ns[(size_t) id].fetch_add(
@@ -1635,7 +1644,8 @@ extern "C" int mh_graph_render_block(MH_PluginGraph* g,
                 // capacity; we store the (possibly truncated) count
                 // and treat n.midi_out_buf[0..count) as live events.
                 n.midi_out_count = midi_out_n;
-                n.midi_dropped += mh_get_midi_out_dropped(n.plugin);
+                n.midi_dropped += mh_get_midi_out_dropped(n.plugin)
+                                + mh_get_sysex_dropped(n.plugin);
             }
             break;
         }

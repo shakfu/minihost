@@ -200,8 +200,19 @@ class _MidiInputNode:
     source: Path | None = None
     # Absolute (sample_offset, status, data1, data2) events, loaded from
     # `source` at the project sample rate.
-    events: list[tuple[int, int, int, int]] = field(default_factory=list, repr=False)
+    events: list[tuple[int, int, int, int] | tuple[int, bytes]] = field(
+        default_factory=list, repr=False
+    )
     node_id: int = -1
+
+
+def _shift(
+    ev: tuple[int, int, int, int] | tuple[int, bytes], delta: int
+) -> tuple[int, int, int, int] | tuple[int, bytes]:
+    """`ev` with `delta` added to its sample offset."""
+    if len(ev) == 2:
+        return (ev[0] + delta, ev[1])
+    return (ev[0] + delta, ev[1], ev[2], ev[3])
 
 
 @dataclass
@@ -212,7 +223,9 @@ class _MidiOutputNode:
     # loads and renders without error.
     sink: Path | None = None
     # Absolute events captured across the render, written to `sink`.
-    captured: list[tuple[int, int, int, int]] = field(default_factory=list, repr=False)
+    captured: list[tuple[int, int, int, int] | tuple[int, bytes]] = field(
+        default_factory=list, repr=False
+    )
     node_id: int = -1
 
 
@@ -1020,10 +1033,10 @@ def _render_loaded(p: LoadedProject, *, progress_callback=None) -> None:
         for ci, mi in enumerate(p.midi_inputs):
             events = mi.events
             cur = midi_cursors[ci]
-            block_events = []
+            block_events: list[tuple[int, int, int, int] | tuple[int, bytes]] = []
             while cur < len(events) and events[cur][0] < block_end:
-                off, status, d1, d2 = events[cur]
-                block_events.append((off - frame, status, d1, d2))
+                ev = events[cur]
+                block_events.append(_shift(ev, -frame))
                 cur += 1
             midi_cursors[ci] = cur
             p.graph.set_midi_input_events(mi.node_id, block_events)
@@ -1050,8 +1063,8 @@ def _render_loaded(p: LoadedProject, *, progress_callback=None) -> None:
             accum[:, frame : frame + n_frames] = scratch[:, :n_frames]
         # Drain MIDI outputs, restoring absolute sample offsets.
         for mo in p.midi_outputs:
-            for off, status, d1, d2 in p.graph.get_midi_output_events(mo.node_id):
-                mo.captured.append((off + frame, status, d1, d2))
+            for ev in p.graph.get_midi_output_events(mo.node_id):
+                mo.captured.append(_shift(ev, frame))
         frame += n_frames
         if progress_callback is not None:
             progress_callback(frame, frames_total)
@@ -1084,7 +1097,7 @@ _MIDI_SINK_TPQ = 480
 
 def _write_midi_events(
     path: Path,
-    events: list[tuple[int, int, int, int]],
+    events: list[tuple[int, int, int, int] | tuple[int, bytes]],
     sample_rate: float,
 ) -> None:
     """Write absolute (sample_offset, status, data1, data2) events to a
@@ -1096,8 +1109,12 @@ def _write_midi_events(
     track = 0
     mf.add_tempo(track, 0, _MIDI_SINK_BPM)
     ticks_per_sec = (_MIDI_SINK_BPM / 60.0) * _MIDI_SINK_TPQ
-    for off, status, d1, d2 in events:
-        tick = int(round((off / float(sample_rate)) * ticks_per_sec))
+    for ev in events:
+        tick = int(round((ev[0] / float(sample_rate)) * ticks_per_sec))
+        if len(ev) == 2:
+            mf.add_sysex(track, tick, ev[1])
+            continue
+        _, status, d1, d2 = ev
         hi = status & 0xF0
         ch = status & 0x0F
         if hi == 0x90 and d2 > 0:
@@ -1112,7 +1129,7 @@ def _write_midi_events(
             mf.add_program_change(track, tick, ch, d1)
         elif hi == 0xE0:
             mf.add_pitch_bend(track, tick, ch, d1 | (d2 << 7))
-        # Other message classes (channel pressure, sysex, ...) are not
+        # Other message classes (channel pressure, ...) are not
         # represented by the MidiFile writer and are dropped.
     mf.save(str(path))
 

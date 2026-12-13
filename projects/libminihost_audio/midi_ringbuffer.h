@@ -35,6 +35,10 @@ int mh_midi_ringbuffer_push(MH_MidiRingBuffer* rb, const MH_MidiEvent* event);
 int mh_midi_ringbuffer_push_at(MH_MidiRingBuffer* rb, const MH_MidiEvent* event,
                                uint64_t time_ns);
 
+// 1 if a push would succeed now (producer thread). It stays true until this
+// producer pushes: the consumer only frees room.
+int mh_midi_ringbuffer_can_push(MH_MidiRingBuffer* rb);
+
 // Pop a single event from the ring buffer (consumer/audio thread)
 // Returns 1 on success, 0 if buffer is empty
 int mh_midi_ringbuffer_pop(MH_MidiRingBuffer* rb, MH_MidiEvent* event);

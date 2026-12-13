@@ -540,9 +540,22 @@ struct LoadedProject {
     struct FileMidiInput {
         juce::String               id;
         MH_NodeId                  node_id;
+        // An MH_MIDI_SYSEX event indexes `sysex`, not a pool; stageSysEx
+        // copies it into sysex_pool for the block that plays it.
         std::vector<MH_MidiEvent>  events;
+        std::vector<std::vector<unsigned char>> sysex;
     };
     std::vector<FileMidiInput>         file_midi_inputs;
+
+    // One block's SysEx, attached to the graph. Cleared and refilled by
+    // whichever renderer stages the block. Owned.
+    MH_SysExPool*                      sysex_pool = nullptr;
+
+    // Rewrite `fmi`'s SysEx events in [begin, end) to index sysex_pool,
+    // adding their messages. Realtime-safe. An event the pool has no room
+    // for becomes a no-op: its status is cleared to 0, which callers drop.
+    void stageSysEx(const FileMidiInput& fmi, MH_MidiEvent* begin,
+                    MH_MidiEvent* end) const;
 
     // Graph node ids of midi_output nodes, in doc.midi_outputs order.
     std::vector<MH_NodeId>             midi_output_node_ids;
@@ -741,10 +754,12 @@ std::unique_ptr<LoadedProject> loadProject(ProjectDocument doc);
 
 // Read a .mid file and flatten it to absolute sample-offset MIDI events
 // (sorted), using the file's tempo map at `sample_rate`. Keeps channel-voice
-// messages, drops meta/sysex. Mirrors Python's midi_file_to_events. Returns
-// false if the file cannot be read.
+// messages and, when `sysex` is given, SysEx as MH_MIDI_SYSEX events
+// indexing it; drops meta and other system messages. Mirrors Python's
+// midi_file_to_events. Returns false if the file cannot be read.
 bool readMidiFileEvents(const juce::File& midi_file, double sample_rate,
-                        std::vector<MH_MidiEvent>& out);
+                        std::vector<MH_MidiEvent>& out,
+                        std::vector<std::vector<unsigned char>>* sysex = nullptr);
 
 // Per-render options. Set fields to override the schema defaults.
 // bit_depth_override == 0 means "use the per-output bit_depth from

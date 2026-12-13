@@ -187,6 +187,12 @@ int mh_audio_is_midi_output_virtual(MH_AudioDevice* dev);
 // duplicating events. Returns 1 if queued, 0 if the ring is full.
 int mh_audio_send_midi(MH_AudioDevice* dev, unsigned char status, unsigned char data1, unsigned char data2);
 
+// Queue a SysEx message for the plugin: the complete message, 0xF0 through
+// 0xF7. Same single-thread rule as mh_audio_send_midi, but a ring of its own,
+// so the two may be called from different threads. Returns 1 if queued, 0
+// if the message is malformed or the ring is full.
+int mh_audio_send_sysex(MH_AudioDevice* dev, const unsigned char* data, int len);
+
 // ---------------------------------------------------------------------------
 // Host playhead
 // ---------------------------------------------------------------------------

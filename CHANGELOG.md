@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.14.0]
+
+### Added
+
+- SysEx (C ABI 2.13.0) through plugins, chains, buses, graphs, MIDI files, the audio device and `render_project`. In Python a SysEx event is `(sample_offset, bytes)`, the complete message from `0xF0` to `0xF7`. It is accepted wherever MIDI tuples are, and plugin output comes back in the same form. `MidiFile.add_sysex` writes one, `get_events` reads it as type `sysex`, and `AudioDevice.send_sysex` queues one live. Device MIDI inputs now receive SysEx; libremidi dropped it by default. In C, `MH_MidiEvent` keeps its layout. A SysEx event has status `0xF0`, and `data1 | data2 << 8` indexes an `MH_SysExPool`, a fixed-capacity arena for one block. Plugins, chains and buses take the pool per call through `_pool` variants of their MIDI process functions; the plain functions drop SysEx. A setter that attached a pool was rejected, because a plugin could keep a pointer to a freed pool. A graph keeps its pool (`mh_graph_set_sysex_pool`), because its input is staged before `mh_graph_render_block`. A variable-length event struct was rejected because it would have broken every caller and every MIDI buffer in the chain, graph and device. The desktop app plays SysEx from project MIDI files and live MIDI input. An AudioUnit receives SysEx at the start of the block, because `MusicDeviceSysEx` takes no sample offset. Design: `docs/dev/sysex.md`.
+
+  ```python
+  out = plugin.process_midi(audio_in, audio_out, [(0, Path("rom1a.syx").read_bytes())])
+  ```
+
+### Fixed
+
+- A plugin's SysEx output, and SysEx in a file read by `mh_midi_file_load`, became a 3-byte `F0 d1 d2` event, and the next plugin in a chain received it as a malformed message. Without a SysEx pool such a message is now dropped and counted by `mh_get_sysex_dropped`.
+- `MidiFile.save` wrote a corrupt file when an event was added before one already in its track: midifile writes events in list order, so the later one became a negative delta. `save` now sorts each track by tick first. Events at the same tick keep the order they were added in; midifile's sort alone moves note-ons after other messages.
+- CLAP: a SysEx output that pointed at the plugin's own input was corrupted. The adapter cleared the host's `MidiBuffer` before copying output events into it, so the copy read storage it was overwriting. Output now goes to a separate buffer.
+
 ## [0.13.0]
 
 ### Added

@@ -208,9 +208,13 @@ class TestEventToMidiTuple:
         assert result[3] == 0x7F  # MSB
 
     def test_unknown_type_returns_none(self):
-        event = {"type": "sysex", "channel": 0}
+        event = {"type": "other", "status": 0xF4}
         result = _event_to_midi_tuple(event, 0)
         assert result is None
+
+    def test_sysex_becomes_an_offset_and_its_bytes(self):
+        event = {"type": "sysex", "data": b"\xf0\x7e\xf7"}
+        assert _event_to_midi_tuple(event, 9) == (9, b"\xf0\x7e\xf7")
 
     def test_missing_channel_defaults_to_zero(self):
         event = {"type": "note_on", "pitch": 60, "velocity": 100}

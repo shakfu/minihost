@@ -207,12 +207,51 @@ void LiveEngine::midiCallback(const unsigned char* data, size_t len,
     static_cast<LiveEngine*>(user_data)->pushIncomingMidi(data, len);
 }
 
+// Copies this chunk's device SysEx from live_sysex_ into the graph's pool,
+// which was cleared for the chunk. One that does not fit is dropped.
+void LiveEngine::stageLiveSysEx_()
+{
+    for (auto& e : midi_chunk_)
+    {
+        const unsigned char* data;
+        int len;
+        const int index = mh_sysex_event_index(&e);
+        if (index < 0) continue;
+        const int staged = mh_sysex_pool_get(live_sysex_.get(), index, &data, &len)
+            ? mh_sysex_pool_add(compiled_->sysex_pool, data, len) : -1;
+        if (staged < 0)
+            e.status = 0;
+        else
+            e = mh_sysex_event(e.sample_offset, staged);
+    }
+    midi_chunk_.erase(std::remove_if(midi_chunk_.begin(), midi_chunk_.end(),
+                          [](const MH_MidiEvent& e) { return e.status == 0; }),
+                      midi_chunk_.end());
+}
+
 void LiveEngine::pushIncomingMidi(const unsigned char* data, size_t len)
 {
-    // Convert to MH_MidiEvent. We only forward 1-3 byte channel
-    // messages; SysEx and longer streams are dropped (the v1 contract
-    // mirrors what mh_process_midi accepts).
-    if (len == 0 || len > 3) return;
+    if (len == 0) return;
+    // SPSC ring push (single-producer here: libremidi calls this on a
+    // dedicated MIDI thread per port).
+    const auto head = midi_head_.load(std::memory_order_relaxed);
+    const auto next = (head + 1) % kMidiRingCapacity;
+    const bool full = next == midi_tail_.load(std::memory_order_acquire);
+    const uint64_t now = mh_midi_clock_ns();
+    if (data[0] == MH_MIDI_SYSEX)
+    {
+        // The record first, then its marker; `full` stays false until this
+        // thread pushes, so a record never lacks a marker.
+        if (full || !sysex_ring_ || len > MH_SYSEX_MAX_LEN
+            || !mh_sysex_ring_push(sysex_ring_.get(), data, (int) len, now))
+            return;
+        midi_ring_[head].ev      = mh_sysex_event(0, 0);
+        midi_ring_[head].time_ns = now;
+        midi_head_.store(next, std::memory_order_release);
+        return;
+    }
+    // Longer messages other than SysEx are dropped.
+    if (len > 3) return;
     MH_MidiEvent ev{};
     ev.sample_offset = 0;        // placed from time_ns by the audio thread
     if (len >= 1) ev.status = data[0];
@@ -231,14 +270,9 @@ void LiveEngine::pushIncomingMidi(const unsigned char* data, size_t len)
         }
     }
 
-    // SPSC ring push (single-producer here: libremidi calls this on a
-    // dedicated MIDI thread per port).
-    const auto head = midi_head_.load(std::memory_order_relaxed);
-    const auto next = (head + 1) % kMidiRingCapacity;
-    if (next == midi_tail_.load(std::memory_order_acquire))
-        return;  // full: drop newest
+    if (full) return;  // drop newest
     midi_ring_[head].ev      = ev;
-    midi_ring_[head].time_ns = mh_midi_clock_ns();
+    midi_ring_[head].time_ns = now;
     midi_head_.store(next, std::memory_order_release);
 }
 
@@ -497,9 +531,22 @@ bool LiveEngine::start(const project::ProjectDocument& doc,
     while (param_queue_.pop(stale_param)) {}
     // The MIDI input stays open while Live is stopped. Drop what it queued,
     // or the first callbacks replay it all at offset 0. The callback is
-    // detached, so this thread is the ring's only consumer.
-    midi_tail_.store(midi_head_.load(std::memory_order_acquire),
-                     std::memory_order_release);
+    // detached, so this thread is the ring's only consumer. Each SysEx
+    // marker takes its record with it.
+    {
+        const std::size_t h = midi_head_.load(std::memory_order_acquire);
+        for (auto t = midi_tail_.load(std::memory_order_relaxed); t != h;
+             t = (t + 1) % kMidiRingCapacity)
+        {
+            const unsigned char* data;
+            int len;
+            uint64_t time_ns;
+            if (midi_ring_[t].ev.status == MH_MIDI_SYSEX
+                && mh_sysex_ring_peek(sysex_ring_.get(), &data, &len, &time_ns))
+                mh_sysex_ring_pop(sysex_ring_.get());
+        }
+        midi_tail_.store(h, std::memory_order_release);
+    }
     was_playing_ = false;
     seen_stops_  = stop_count_.load();   // stops before this run are done
     last_bpm_    = 0.0;
@@ -927,12 +974,36 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
     // offsets come out in order.
     const uint64_t cb_ns = mh_midi_clock_ns();
     midi_scratch_.clear();
+    mh_sysex_pool_clear(live_sysex_.get());
     {
         std::size_t t = midi_tail_.load(std::memory_order_relaxed);
         const std::size_t h = midi_head_.load(std::memory_order_acquire);
         while (t != h && midi_scratch_.size() < 256)
         {
             MH_MidiEvent ev = midi_ring_[t].ev;
+            if (ev.status == MH_MIDI_SYSEX)
+            {
+                // A marker's record is in sysex_ring_. One that does not fit
+                // this callback's pool waits, with everything after it.
+                const unsigned char* data;
+                int len;
+                uint64_t time_ns;
+                int index = -1;
+                if (mh_sysex_ring_peek(sysex_ring_.get(), &data, &len, &time_ns))
+                {
+                    index = mh_sysex_pool_add(live_sysex_.get(), data, len);
+                    // Full: wait. An empty pool that refuses it never will.
+                    if (index == -2 && mh_sysex_pool_count(live_sysex_.get()) > 0)
+                        break;
+                    mh_sysex_ring_pop(sysex_ring_.get());
+                }
+                if (index < 0)   // malformed or too large: dropped
+                {
+                    t = (t + 1) % kMidiRingCapacity;
+                    continue;
+                }
+                ev = mh_sysex_event(0, index);
+            }
             ev.sample_offset = mh_midi_time_to_offset(
                 midi_ring_[t].time_ns, midi_prev_cb_ns_, cb_ns, numSamples);
             midi_scratch_.push_back(ev);
@@ -1035,6 +1106,8 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
         auto* graph = compiled_->graph->handle();
         const auto& fmis = compiled_->file_midi_inputs;
         const bool stopped_now = was_playing_ && (!play || stopped_since);
+        mh_sysex_pool_clear(compiled_->sysex_pool);
+        stageLiveSysEx_();
         for (size_t k = 0; k < fmis.size(); ++k)
         {
             auto& f = file_midi_[k];
@@ -1048,6 +1121,13 @@ void LiveEngine::audioDeviceIOCallbackWithContext(
                         emit(it->sample_offset, *it);
                 },
                 chunk_pos, n, play, stopped_now, loop_on, loop_s, loop_e);
+            // File SysEx indexes fmis[k].sysex; device SysEx in midi_chunk_
+            // already indexes the graph's pool, so only the file's is staged.
+            compiled_->stageSysEx(fmis[k], f.events.data(),
+                                  f.events.data() + f.events.size());
+            f.events.erase(std::remove_if(f.events.begin(), f.events.end(),
+                               [](const MH_MidiEvent& e) { return e.status == 0; }),
+                           f.events.end());
             f.merged.clear();
             size_t a = 0, b = 0;
             while (a < f.events.size() || b < midi_chunk_.size())

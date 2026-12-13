@@ -1317,13 +1317,14 @@ static int cmd_process(const char* plugin_path,
      * MIDI-only render sizes its (silent) input from the MIDI duration.
      */
     MH_MidiEvent* midi_events = NULL;
+    MH_SysExPool* midi_sysex = NULL;  /* the file's SysEx; events index it */
     int num_midi_events = 0;
     double midi_duration = 0.0;
     if (has_midi) {
         char midi_err[1024] = {0};
-        if (!mh_midi_file_load(midi_file, sample_rate, &midi_events,
-                               &num_midi_events, &midi_duration,
-                               midi_err, sizeof(midi_err))) {
+        if (!mh_midi_file_load_sysex(midi_file, sample_rate, &midi_events,
+                                     &num_midi_events, &midi_duration, &midi_sysex,
+                                     midi_err, sizeof(midi_err))) {
             fprintf(stderr, "Error: %s: %s\n", midi_file, midi_err);
             return 1;
         }
@@ -1384,6 +1385,8 @@ static int cmd_process(const char* plugin_path,
             if (audio_data) mh_audio_data_free(audio_data);
             free(raw_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
         sc_ch = (int)sc_data->channels;
@@ -1403,6 +1406,8 @@ static int cmd_process(const char* plugin_path,
         if (sc_data) mh_audio_data_free(sc_data);
         free(raw_data);
         mh_midi_file_free(midi_events);
+        mh_sysex_pool_free(midi_sysex);
+        midi_sysex = NULL;
         return 1;
     }
 
@@ -1426,6 +1431,8 @@ static int cmd_process(const char* plugin_path,
             if (sc_data) mh_audio_data_free(sc_data);
             free(raw_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
         mh_set_program(p, preset_index);
@@ -1447,6 +1454,8 @@ static int cmd_process(const char* plugin_path,
             if (sc_data) mh_audio_data_free(sc_data);
             free(raw_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
         mh_set_param(p, idx, val);
@@ -1502,6 +1511,8 @@ static int cmd_process(const char* plugin_path,
         if (sc_data) mh_audio_data_free(sc_data);
         free(raw_data);
         mh_midi_file_free(midi_events);
+        mh_sysex_pool_free(midi_sysex);
+        midi_sysex = NULL;
         return 1;
     }
     int tail_frames = 0;
@@ -1542,6 +1553,8 @@ static int cmd_process(const char* plugin_path,
         if (sc_data) mh_audio_data_free(sc_data);
         free(raw_data);
         mh_midi_file_free(midi_events);
+        mh_sysex_pool_free(midi_sysex);
+        midi_sysex = NULL;
         return 1;
     }
 
@@ -1642,17 +1655,19 @@ static int cmd_process(const char* plugin_path,
             const float* sc_ptrs[32];
             for (int c = 0; c < proc_sc_ch; c++)
                 sc_ptrs[c] = sc_channels[c] + start;
-            mh_process_sidechain_midi_io(p, in_ptrs, out_ptrs, sc_ptrs, bsize,
-                                         num_block_midi > 0 ? block_midi : NULL,
-                                         num_block_midi, NULL, 0, NULL);
+            mh_process_sidechain_midi_io_pool(p, in_ptrs, out_ptrs, sc_ptrs, bsize,
+                                              num_block_midi > 0 ? block_midi : NULL,
+                                              num_block_midi, NULL, 0, NULL,
+                                              midi_sysex);
         } else if (has_midi || has_param_automation) {
-            mh_process_auto(p,
-                            in_ptrs, out_ptrs, bsize,
-                            num_block_midi > 0 ? block_midi : NULL,
-                            num_block_midi,
-                            NULL, 0, NULL,
-                            (start == 0) ? param_changes : NULL,
-                            (start == 0) ? num_changes : 0);
+            mh_process_auto_pool(p,
+                                 in_ptrs, out_ptrs, bsize,
+                                 num_block_midi > 0 ? block_midi : NULL,
+                                 num_block_midi,
+                                 NULL, 0, NULL,
+                                 (start == 0) ? param_changes : NULL,
+                                 (start == 0) ? num_changes : 0,
+                                 midi_sysex);
         } else if (use_double && supports_double && in_d && out_d) {
             const double* in_d_ptrs[32];
             double* out_d_ptrs[32];
@@ -1676,6 +1691,8 @@ static int cmd_process(const char* plugin_path,
     }
 
     mh_midi_file_free(midi_events);
+    mh_sysex_pool_free(midi_sysex);
+    midi_sysex = NULL;
     midi_events = NULL;
 
     // --- Latency compensation ---
@@ -2109,13 +2126,14 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
 
     /* --- Input MIDI (optional) --- */
     MH_MidiEvent* midi_events = NULL;
+    MH_SysExPool* midi_sysex = NULL;  /* the file's SysEx; events index it */
     int num_midi_events = 0;
     double midi_duration = 0.0;
     if (has_midi) {
         char midi_err[1024] = {0};
-        if (!mh_midi_file_load(midi_file, sample_rate, &midi_events,
-                               &num_midi_events, &midi_duration,
-                               midi_err, sizeof(midi_err))) {
+        if (!mh_midi_file_load_sysex(midi_file, sample_rate, &midi_events,
+                                     &num_midi_events, &midi_duration, &midi_sysex,
+                                     midi_err, sizeof(midi_err))) {
             fprintf(stderr, "Error: %s: %s\n", midi_file, midi_err);
             if (audio_data) mh_audio_data_free(audio_data);
             return 1;
@@ -2147,6 +2165,8 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
             if (session) mh_session_close(session);
             if (audio_data) mh_audio_data_free(audio_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
         opened++;
@@ -2172,6 +2192,8 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
         for (int i = 0; i < opened; i++) mh_close(plugins[i]);
         if (audio_data) mh_audio_data_free(audio_data);
         mh_midi_file_free(midi_events);
+        mh_sysex_pool_free(midi_sysex);
+        midi_sysex = NULL;
         return 1;
     }
 
@@ -2185,6 +2207,8 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
             for (int j = 0; j < opened; j++) mh_close(plugins[j]);
             if (audio_data) mh_audio_data_free(audio_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
         if (!mh_chain_set_mix(chain, idx, value)) {
@@ -2195,6 +2219,8 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
             for (int j = 0; j < opened; j++) mh_close(plugins[j]);
             if (audio_data) mh_audio_data_free(audio_data);
             mh_midi_file_free(midi_events);
+            mh_sysex_pool_free(midi_sysex);
+            midi_sysex = NULL;
             return 1;
         }
     }
@@ -2238,6 +2264,8 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
         for (int i = 0; i < opened; i++) mh_close(plugins[i]);
         if (audio_data) mh_audio_data_free(audio_data);
         mh_midi_file_free(midi_events);
+        mh_sysex_pool_free(midi_sysex);
+        midi_sysex = NULL;
         return 1;
     }
     if (audio_data) {
@@ -2274,13 +2302,15 @@ static int cmd_chain(const char** plugin_paths, int num_plugins,
             midi_cursor++;
         }
 
-        mh_chain_process_midi_io(chain, in_ptrs, out_ptrs, bsize,
-                                 num_block_midi > 0 ? block_midi : NULL,
-                                 num_block_midi,
-                                 NULL, 0, NULL);
+        mh_chain_process_midi_io_pool(chain, in_ptrs, out_ptrs, bsize,
+                                      num_block_midi > 0 ? block_midi : NULL,
+                                      num_block_midi,
+                                      NULL, 0, NULL, midi_sysex);
     }
 
     mh_midi_file_free(midi_events);
+    mh_sysex_pool_free(midi_sysex);
+    midi_sysex = NULL;
     midi_events = NULL;
 
     /* --- Latency compensation and write --- */
@@ -2385,13 +2415,14 @@ static int cmd_bus(const char** branch_specs, int num_branches,
     }
 
     MH_MidiEvent* midi_events = NULL;
+    MH_SysExPool* midi_sysex = NULL;  /* the file's SysEx; events index it */
     int num_midi_events = 0;
     double midi_duration = 0.0;
     if (has_midi) {
         char midi_err[1024] = {0};
-        if (!mh_midi_file_load(midi_file, sample_rate, &midi_events,
-                               &num_midi_events, &midi_duration,
-                               midi_err, sizeof(midi_err))) {
+        if (!mh_midi_file_load_sysex(midi_file, sample_rate, &midi_events,
+                                     &num_midi_events, &midi_duration, &midi_sysex,
+                                     midi_err, sizeof(midi_err))) {
             fprintf(stderr, "Error: %s: %s\n", midi_file, midi_err);
             if (audio_data) mh_audio_data_free(audio_data);
             return 1;
@@ -2569,10 +2600,10 @@ static int cmd_bus(const char** branch_specs, int num_branches,
             midi_cursor++;
         }
 
-        mh_bus_process_midi_io(bus, bus_in > 0 ? in_ptrs : NULL, out_ptrs, bsize,
-                               num_block_midi > 0 ? block_midi : NULL,
-                               num_block_midi,
-                               NULL, 0, NULL, NULL);
+        mh_bus_process_midi_io_pool(bus, bus_in > 0 ? in_ptrs : NULL, out_ptrs, bsize,
+                                    num_block_midi > 0 ? block_midi : NULL,
+                                    num_block_midi,
+                                    NULL, 0, NULL, NULL, midi_sysex);
     }
 
     /* --- Latency compensation and write --- */
@@ -2615,6 +2646,8 @@ cleanup:
     for (int i = 0; i < num_plugins; i++) mh_close(plugins[i]);
     if (audio_data) mh_audio_data_free(audio_data);
     mh_midi_file_free(midi_events);
+    mh_sysex_pool_free(midi_sysex);
+    midi_sysex = NULL;
     return rc;
 }
 

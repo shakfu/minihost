@@ -554,3 +554,72 @@ def test_live_midi_clock_follows_a_loop_wrap(tmp_path):
                 want.append((p * LOOP + t, 0xF8, 0, 0))
     want.append((take, 0xFC, 0, 0))  # Stop
     assert events == want
+
+
+# ----------------------------------------------------------------- SysEx --
+#
+# Device SysEx reaches a midi_output in place among short messages, alone
+# and merged with a file's events, which carry SysEx of their own.
+
+FILE_SYSEX = b"\xf0\x7d" + bytes(i & 0x7F for i in range(300)) + b"\xf7"
+DEVICE_MIDI = [
+    bytes([0x91, 70, 100]),
+    b"\xf0\x43\x00\x00\x01\x1b" + bytes(i & 0x7F for i in range(156)) + b"\xf7",
+    bytes([0x81, 70, 0]),
+    b"\xf0\x43\x00\x09\x20\x00" + bytes((i * 7) & 0x7F for i in range(4096)) + b"\xf7",
+    bytes([0x91, 72, 1]),
+]
+
+
+def _sysex_log(proj):
+    events = []
+    for line in proj.with_suffix(".midi.txt").read_text().splitlines():
+        parts = line.split()
+        if parts[1] == "sysex":
+            events.append((int(parts[0]), bytes.fromhex(parts[2])))
+        else:
+            events.append((int(parts[0]), bytes(int(x) for x in parts[1:])))
+    return events
+
+
+def _sysex_project(tmp_path, with_file):
+    proj = _midi_project(tmp_path, 1.0, notes=[(0, "on", 60), (1, "off", 60)])
+    doc = json.loads(proj.read_text())
+    mi = next(n for n in doc["nodes"] if n["id"] == "mi")
+    if with_file:
+        mf = minihost.MidiFile()
+        tpq = mf.ticks_per_quarter
+        mf.add_tempo(0, 0, 120.0)
+        mf.add_note_on(0, 0, 0, 60, 100)
+        mf.add_sysex(0, tpq // 2, FILE_SYSEX)
+        mf.add_note_off(0, tpq, 0, 60, 0)
+        assert mf.save(mi["source"])
+    else:
+        del mi["source"]
+    proj.write_text(json.dumps(doc))
+    midi_in = tmp_path / "midi_in.txt"
+    midi_in.write_text("\n".join(m.hex() for m in DEVICE_MIDI))
+    _run(f"--live-selftest={proj}", f"--live-midi-in={midi_in}")
+    return _sysex_log(proj)
+
+
+@skip_if_no_desktop
+def test_live_device_sysex_reaches_the_graph_in_order(tmp_path):
+    log = _sysex_project(tmp_path, with_file=False)
+    assert [m for _, m in log] == DEVICE_MIDI
+    assert all(0 <= f < CALLBACK for f, _ in log)
+
+
+@skip_if_no_desktop
+def test_live_device_sysex_merges_with_file_sysex(tmp_path):
+    log = _sysex_project(tmp_path, with_file=True)
+    assert [m for _, m in log if m in DEVICE_MIDI] == DEVICE_MIDI
+    take = SR
+    want = []
+    for base in (0, take + CALLBACK):
+        want += [
+            (base, bytes([0x90, 60, 100])),
+            (base + BEAT // 2, FILE_SYSEX),
+            (base + BEAT, bytes([0x80, 60, 0])),
+        ]
+    assert [e for e in log if e[1] not in DEVICE_MIDI] == want

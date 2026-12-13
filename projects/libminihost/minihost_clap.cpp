@@ -789,8 +789,10 @@ public:
         if (status == CLAP_PROCESS_ERROR)
             silence(buffer);
 
-        midi.clear();
-        handleOutputEvents(&midi);
+        // A SysEx output may point into midi, which the plugin got as input.
+        outMidi_.clear();
+        handleOutputEvents(&outMidi_);
+        midi.swapWith(outMidi_);
     }
 
     bool acceptsMidi() const override  { return ! ports_.noteIn.empty(); }
@@ -1006,6 +1008,7 @@ private:
         const size_t maxEvents = paramList_.size() * 2 + 4096;
         inEvents_.reserve(maxEvents, maxEvents * 64);
         outEvents_.reserve(maxEvents, maxEvents * 64);
+        outMidi_.ensureSize(maxEvents * 16);
 
         host_->inst = this;
     }
@@ -1455,6 +1458,7 @@ private:
     std::vector<int> inScratchCh_, outScratchCh_;
     AudioBuffer<float> inScratch_, outScratch_;
     EventList inEvents_, outEvents_;
+    MidiBuffer outMidi_;
 };
 
 #if MINIHOST_CLAP_EDITOR

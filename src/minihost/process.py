@@ -43,7 +43,8 @@ if TYPE_CHECKING:
 
 ProgressCallback = Callable[[int, int], None]
 
-MidiEvent = tuple[int, int, int, int]
+# (sample_offset, status, data1, data2), or (sample_offset, bytes) for SysEx.
+MidiEvent = Union[tuple[int, int, int, int], tuple[int, bytes]]
 ParamChangePlugin = tuple[int, int, float]  # (sample, param_idx, value)
 ParamChangeChain = tuple[int, int, int, float]  # (sample, plugin_idx, param_idx, value)
 MidiInput = Union[str, Path, MidiFile, Sequence[MidiEvent]]
@@ -123,14 +124,27 @@ def _to_audiobuffer(audio: Any, in_ch_required: int) -> AudioBuffer:
 
 
 def _check_midi_event(ev: Any) -> None:
-    """Raise ValueError unless ``ev`` is a valid (offset, status, d1, d2) tuple.
+    """Raise ValueError unless ``ev`` is a valid (offset, status, d1, d2) or
+    (offset, bytes) tuple.
 
     Offsets are checked here because `_slice_block_events` clamps a negative
-    one to 0 before the native parser sees it.
+    one to 0 before the native parser sees it. SysEx bytes are checked by
+    the native parser.
     """
+    if isinstance(ev, tuple) and len(ev) == 2:
+        try:
+            offset = operator.index(ev[0])
+        except TypeError:
+            raise ValueError(f"MIDI event {ev!r}: offset must be an integer") from None
+        if offset < 0:
+            raise ValueError(f"MIDI event {ev!r}: sample_offset must be >= 0")
+        if not isinstance(ev[1], (bytes, bytearray, memoryview)):
+            raise ValueError(f"MIDI event {ev!r}: SysEx data must be bytes")
+        return
     if not (isinstance(ev, tuple) and len(ev) == 4):
         raise ValueError(
-            "MIDI events must be 4-tuples of (sample_offset, status, data1, data2)."
+            "MIDI events must be 4-tuples of (sample_offset, status, data1, "
+            "data2), or (sample_offset, bytes) for SysEx."
         )
     try:
         offset, status, d1, d2 = (operator.index(v) for v in ev)
@@ -151,7 +165,8 @@ def _load_midi_events(
     """Resolve ``midi`` (file path, MidiFile, or list of events) into a
     sorted ``(events_by_sample, max_sample)`` pair.
 
-    Event tuples are ``(sample_offset, status, data1, data2)``.
+    Event tuples are ``(sample_offset, status, data1, data2)``, or
+    ``(sample_offset, bytes)`` for SysEx.
     """
     # Already-resolved event list -- pass through after sort.
     if isinstance(midi, (list, tuple)) and (

@@ -186,6 +186,7 @@ def _collect_midi_events(midi_file: MidiFile) -> list[dict]:
                 "control_change",
                 "program_change",
                 "pitch_bend",
+                "sysex",
             ):
                 all_events.append(event)
 
@@ -196,9 +197,12 @@ def _collect_midi_events(midi_file: MidiFile) -> list[dict]:
 
 def _event_to_midi_tuple(
     event: dict, sample_offset: int
-) -> tuple[int, int, int, int] | None:
-    """Convert event dict to (sample_offset, status, data1, data2) tuple."""
+) -> tuple[int, int, int, int] | tuple[int, bytes] | None:
+    """Convert event dict to (sample_offset, status, data1, data2) tuple,
+    or (sample_offset, bytes) for SysEx."""
     event_type = event["type"]
+    if event_type == "sysex":
+        return (sample_offset, event["data"])
     channel = event.get("channel", 0)
 
     if event_type == "note_on":
@@ -231,13 +235,13 @@ def _event_to_midi_tuple(
 def midi_file_to_events(
     midi_file: Union[MidiFile, str],
     sample_rate: float,
-) -> list[tuple[int, int, int, int]]:
+) -> list[tuple[int, int, int, int] | tuple[int, bytes]]:
     """Flatten a MIDI file to absolute sample-offset events.
 
-    Returns a list of ``(sample_offset, status, data1, data2)`` tuples
-    sorted by sample offset, using the file's tempo map to convert ticks
-    to samples at ``sample_rate``. Meta events (tempo, etc.) are dropped;
-    only playable channel-voice messages are kept. This is the same
+    Returns a list of ``(sample_offset, status, data1, data2)`` tuples,
+    and ``(sample_offset, bytes)`` for SysEx, sorted by sample offset,
+    using the file's tempo map to convert ticks to samples at
+    ``sample_rate``. Meta events (tempo, etc.) are dropped. This is the same
     conversion :class:`MidiRenderer` performs internally, exposed for
     callers (e.g. the project loader) that drive a graph block by block.
 
@@ -253,7 +257,7 @@ def midi_file_to_events(
 
     tempo_map = _build_tempo_map(mf)
     tpq = mf.ticks_per_quarter
-    events: list[tuple[int, int, int, int]] = []
+    events: list[tuple[int, int, int, int] | tuple[int, bytes]] = []
     to_seconds = _tick_converter(tempo_map, tpq)
     for event in _collect_midi_events(mf):
         seconds = to_seconds(event["tick"])

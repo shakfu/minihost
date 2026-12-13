@@ -49,6 +49,9 @@
 //       <project>.probed.json. --live-callback=<n> sets the device
 //       callback size. --live-device-input=<wav> feeds the file to the
 //       device_input nodes and sets the take length to its length.
+//       --live-midi-in=<file> feeds each line, a message in hex, through
+//       the MIDI input callback before the first callback. In <project>.midi.txt
+//       a SysEx event is "frame sysex <hex>".
 //       --live-restart plays the second take right after Stop, with no
 //       callback between them. Prints "protect_mutes=<n>", the chunks a
 //       protected device_output muted. Writes what midi_monitor nodes
@@ -1854,6 +1857,8 @@ public:
             if (args.containsOption("--live-device-input"))
                 o.device_input = juce::File(
                     args.removeValueForOption("--live-device-input"));
+            if (args.containsOption("--live-midi-in"))
+                o.midi_in = juce::File(args.removeValueForOption("--live-midi-in"));
             setApplicationReturnValue(runLiveSelfTest(juce::File(path), o));
             quit();
             return;
@@ -2914,7 +2919,8 @@ private:
     }
 
     // Appends the events now held by each midi_output node as lines of
-    // "frame status data1 data2", frames offset by `base`.
+    // "frame status data1 data2", or "frame sysex <hex>", frames offset by
+    // `base`.
     static void appendMidiOutputs(project::LoadedProject& lp, long long base,
                                   juce::String& log)
     {
@@ -2925,8 +2931,19 @@ private:
             mh_graph_get_midi_output_events(lp.graph->handle(), nid, evs,
                                             MH_GRAPH_MIDI_OUTPUT_CAPACITY, &count);
             for (int i = 0; i < std::min(count, MH_GRAPH_MIDI_OUTPUT_CAPACITY); ++i)
+            {
+                const unsigned char* data;
+                int len;
+                if (mh_sysex_pool_get(lp.sysex_pool, mh_sysex_event_index(&evs[i]),
+                                      &data, &len))
+                {
+                    log << (base + evs[i].sample_offset) << " sysex "
+                        << juce::String::toHexString(data, len, 0) << "\n";
+                    continue;
+                }
                 log << (base + evs[i].sample_offset) << " " << (int) evs[i].status
                     << " " << (int) evs[i].data1 << " " << (int) evs[i].data2 << "\n";
+            }
         }
     }
 
@@ -2937,6 +2954,7 @@ private:
         bool       restart         = false;
         int        callback_frames = 0;   // 0: 300, or the block size with MIDI outputs
         juce::File device_input;          // fed to device_input nodes; sets the length
+        juce::File midi_in;               // hex messages for the MIDI input callback
     };
 
     // Two takes of the project length each, in uneven callback sizes, so
@@ -3006,6 +3024,20 @@ private:
             {
                 if (!engine.play(err))
                     return fail(err.toRawUTF8());
+                if (take == 0 && o.midi_in != juce::File())
+                {
+                    juce::StringArray lines;
+                    o.midi_in.readLines(lines);
+                    for (const auto& line : lines)
+                    {
+                        juce::MemoryBlock bytes;
+                        bytes.loadFromHexString(line);
+                        if (bytes.getSize() > 0)
+                            LiveEngine::midiCallback(
+                                static_cast<const unsigned char*>(bytes.getData()),
+                                bytes.getSize(), &engine);
+                    }
+                }
                 if (!engine.isRecording())
                     return fail("isRecording() false after play()");
                 // One extra callback after the take carries the Stop note-offs.

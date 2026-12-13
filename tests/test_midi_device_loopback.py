@@ -124,6 +124,58 @@ def test_send_midi_reaches_the_device_output(device):
     assert sorted(received) == sorted(expected)
 
 
+# A DX7 single-voice dump's length, F0 through F7.
+SYSEX = b"\xf0\x43\x00\x00\x01\x1b" + bytes(i & 0x7F for i in range(156)) + b"\xf7"
+
+
+def test_send_sysex_reaches_the_device_output(device):
+    device.create_virtual_midi_output("mh-loop-sysex-out")
+    device.start()
+
+    received: list[bytes] = []
+    second = SYSEX[:-2] + b"\x7e\xf7"
+    expected = [
+        bytes([0x90, 70, 33]),
+        SYSEX,
+        bytes([0x80, 70, 0]),
+        second,
+        bytes([0x90, 72, 1]),
+    ]
+    with _listen("mh-loop-sysex-out", received):
+        for msg in expected:
+            if msg[0] == 0xF0:
+                device.send_sysex(msg)
+            else:
+                device.send_midi(*msg)
+        _wait_for(received, len(expected))
+
+    assert received == expected
+
+
+def test_sysex_round_trips_through_the_device_input(device):
+    device.create_virtual_midi_input("mh-loop-sysex-in")
+    device.create_virtual_midi_output("mh-loop-sysex-in-out")
+    device.start()
+
+    received: list[bytes] = []
+    with _listen("mh-loop-sysex-in-out", received):
+        dest = midi_loopback.wait_for_destination("mh-loop-sysex-in")
+        assert dest is not None, "device's virtual MIDI input never appeared"
+        with midi_loopback.Sender() as sender:
+            sender.send(dest, SYSEX)
+            _wait_for(received, 1)
+
+    assert received == [SYSEX]
+
+
+def test_send_sysex_validates_before_queueing(device):
+    with pytest.raises(ValueError, match="send_sysex"):
+        device.send_midi(0xF0, 1, 2)
+    for bad in (b"\xf0\x01", b"\x01\xf7", b"\xf0\x80\xf7"):
+        with pytest.raises(ValueError):
+            device.send_sysex(bad)
+
+
 linux_through = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
     reason="Midi Through is an ALSA (snd-seq-dummy) port",

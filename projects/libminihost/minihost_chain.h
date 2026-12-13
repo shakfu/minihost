@@ -16,6 +16,7 @@ extern "C" {
 // Forward declarations
 typedef struct MH_Plugin MH_Plugin;
 typedef struct MH_MidiEvent MH_MidiEvent;
+typedef struct MH_SysExPool MH_SysExPool;
 typedef struct MH_PluginChain MH_PluginChain;
 
 // Sample-accurate parameter automation for plugin chains
@@ -106,9 +107,37 @@ int mh_chain_process_midi_io(MH_PluginChain* chain,
                              int* num_midi_out);
 
 // MIDI events the last mh_chain_process_midi_io / mh_chain_process_auto call
-// dropped: between plugins past the 4096-event stage capacity, or past the
-// caller's midi_out_capacity. Call from the thread that processes.
+// dropped: between plugins past the 4096-event stage capacity, past the
+// caller's midi_out_capacity, or SysEx a plugin could not resolve or store
+// (see mh_get_sysex_dropped). Call from the thread that processes.
 int mh_chain_get_midi_dropped(MH_PluginChain* chain);
+
+// mh_chain_process_midi_io and mh_chain_process_auto with a SysEx pool for
+// this call, which every plugin in the chain uses (see MH_SysExPool in
+// minihost.h). NULL is the same as the plain function, which drops SysEx.
+int mh_chain_process_midi_io_pool(MH_PluginChain* chain,
+                                  const float* const* inputs,
+                                  float* const* outputs,
+                                  int nframes,
+                                  const MH_MidiEvent* midi_in,
+                                  int num_midi_in,
+                                  MH_MidiEvent* midi_out,
+                                  int midi_out_capacity,
+                                  int* num_midi_out,
+                                  MH_SysExPool* pool);
+
+int mh_chain_process_auto_pool(MH_PluginChain* chain,
+                               const float* const* inputs,
+                               float* const* outputs,
+                               int nframes,
+                               const MH_MidiEvent* midi_in,
+                               int num_midi_in,
+                               MH_MidiEvent* midi_out,
+                               int midi_out_capacity,
+                               int* num_midi_out,
+                               const MH_ChainParamChange* param_changes,
+                               int num_param_changes,
+                               MH_SysExPool* pool);
 
 // Get total latency of the chain in samples (sum of all plugin latencies).
 int mh_chain_get_latency_samples(MH_PluginChain* chain);

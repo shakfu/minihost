@@ -1179,15 +1179,18 @@ def _midi_loop_thread(audio, midi_file_path, sample_rate, stop_event):
 
     while not stop_event.is_set():
         loop_start = time.monotonic()
-        for sample_pos, status, d1, d2 in events:
+        for ev in events:
             if stop_event.is_set():
                 return
-            target = loop_start + sample_pos / sample_rate
+            target = loop_start + ev[0] / sample_rate
             now = time.monotonic()
             if target > now:
                 if stop_event.wait(target - now):
                     return
-            audio.send_midi(int(status), int(d1), int(d2))
+            if len(ev) == 2:
+                audio.send_sysex(ev[1])
+            else:
+                audio.send_midi(int(ev[1]), int(ev[2]), int(ev[3]))
 
         # Wait the remaining loop duration.
         loop_end = loop_start + loop_samples / sample_rate
@@ -1420,8 +1423,8 @@ def cmd_play(args: argparse.Namespace) -> int:
 
     # Wire up MidiIn -> mapper -> forwarder. The mapper translates mapped
     # CCs to plugin.set_param; on_unmapped forwards everything else (notes,
-    # unmapped CCs) into the plugin's MIDI queue via audio.send_midi.
-    # SysEx and longer messages aren't forwarded (send_midi takes 3 bytes).
+    # unmapped CCs, SysEx) into the plugin's MIDI queue via audio.send_midi
+    # and audio.send_sysex.
     midi_in_handle = None
     if midi_mapper is not None:
 
@@ -1431,7 +1434,9 @@ def cmd_play(args: argparse.Namespace) -> int:
             # message instead.
             n = len(data)
             try:
-                if n >= 3:
+                if n and data[0] == 0xF0:
+                    audio.send_sysex(data)
+                elif n >= 3:
                     audio.send_midi(data[0], data[1], data[2])
                 elif n == 2:
                     audio.send_midi(data[0], data[1], 0)

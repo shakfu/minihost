@@ -10,6 +10,7 @@
 #include "minihost_midi.h"
 #include "minihost_osc.h"
 #include "midi_ringbuffer.h"
+#include "sysex_ringbuffer.h"
 #include "param_ringbuffer.h"
 #include "transport_ringbuffer.h"
 #include "audio_ringbuffer.h"
@@ -162,6 +163,13 @@ struct MH_AudioDevice {
     MH_MidiRingBuffer* midi_in_buffer;   // MIDI thread -> audio thread
     MH_MidiRingBuffer* midi_send_buffer; // app thread  -> audio thread
     MH_MidiRingBuffer* midi_out_buffer;  // audio thread -> MIDI output
+    // SysEx takes the same three paths in rings of its own, since a message
+    // does not fit an MH_MidiEvent. sysex_pool holds one callback's
+    // messages, in and out; the audio thread clears it each callback.
+    MH_SysExRing* sysex_in_buffer;   // MIDI thread -> audio thread
+    MH_SysExRing* sysex_send_buffer; // app thread  -> audio thread
+    MH_SysExRing* sysex_out_buffer;  // audio thread -> MIDI output
+    MH_SysExPool* sysex_pool;
     // Start time of the previous audio callback, for placing timestamped
     // MIDI (mh_midi_time_to_offset). 0 until the first callback after start.
     uint64_t midi_prev_cb_ns;
@@ -340,6 +348,16 @@ static int period_frames(ma_uint32 negotiated, int requested,
     return (int)period;
 }
 
+// SysEx rings and the per-callback pool. A failure leaves SysEx dropped
+// rather than failing the open: the device still plays.
+#define MH_AUDIO_SYSEX_RING_BYTES (128 * 1024)
+static void create_sysex_buffers(MH_AudioDevice* dev) {
+    dev->sysex_in_buffer = mh_sysex_ring_create(MH_AUDIO_SYSEX_RING_BYTES);
+    dev->sysex_send_buffer = mh_sysex_ring_create(MH_AUDIO_SYSEX_RING_BYTES);
+    dev->sysex_out_buffer = mh_sysex_ring_create(MH_AUDIO_SYSEX_RING_BYTES);
+    dev->sysex_pool = mh_sysex_pool_create(256, MH_AUDIO_SYSEX_RING_BYTES);
+}
+
 // Allocate non-interleaved buffer array. calloc checks both products.
 static float** alloc_channel_buffers(int channels, int frames) {
     if (channels <= 0 || frames <= 0) return NULL;
@@ -373,8 +391,9 @@ static void free_channel_buffers(float** buffers, int channels) {
 // Attach after the port is open; detach before it is closed.
 static void midi_out_pump_attach(MH_AudioDevice* dev) {
     if (!dev->midi_out || !dev->midi_out_buffer) return;
-    MH_MidiOutPump* pump = mh_midi_out_pump_start(dev->midi_out,
-                                                  dev->midi_out_buffer);
+    MH_MidiOutPump* pump = mh_midi_out_pump_start_sysex(dev->midi_out,
+                                                        dev->midi_out_buffer,
+                                                        dev->sysex_out_buffer);
     mh_atomic_store_release_ptr((void* volatile*)&dev->midi_out_pump, pump);
 }
 
@@ -393,12 +412,24 @@ static void midi_out_pump_detach(MH_AudioDevice* dev) {
         while (mh_midi_ringbuffer_pop_all(dev->midi_out_buffer, discard, 64) > 0)
             ;
     }
+    const unsigned char* data;
+    int len;
+    uint64_t t;
+    while (dev->sysex_out_buffer &&
+           mh_sysex_ring_peek(dev->sysex_out_buffer, &data, &len, &t))
+        mh_sysex_ring_pop(dev->sysex_out_buffer);
 }
 
 // MIDI input callback - called from MIDI thread when messages arrive
 static void midi_input_callback(const unsigned char* data, size_t len, void* user_data) {
     MH_AudioDevice* dev = (MH_AudioDevice*)user_data;
     if (!dev || !dev->midi_in_buffer || len < 1) return;
+
+    if (data[0] == 0xF0) {
+        if (dev->sysex_in_buffer && len <= MH_SYSEX_MAX_LEN)
+            mh_sysex_ring_push(dev->sysex_in_buffer, data, (int)len, mh_midi_clock_ns());
+        return;
+    }
 
     MH_MidiEvent event;
     event.sample_offset = 0;  // set from the arrival time by the audio thread
@@ -495,6 +526,26 @@ static void transport_advance(MH_AudioDevice* dev, int frames) {
     }
 }
 
+// Move queued SysEx into the pool as events, up to max. A message the pool
+// has no room for this callback stays queued for the next.
+static int drain_sysex(MH_AudioDevice* dev, MH_SysExRing* ring,
+                       MH_MidiEvent* events, uint64_t* times, int max) {
+    int n = 0;
+    const unsigned char* data;
+    int len;
+    uint64_t t;
+    while (ring && n < max && mh_sysex_ring_peek(ring, &data, &len, &t)) {
+        const int index = mh_sysex_pool_add(dev->sysex_pool, data, len);
+        if (index == -2) break;  // full: retry next callback
+        mh_sysex_ring_pop(ring);
+        if (index < 0) continue; // malformed: discarded
+        events[n] = mh_sysex_event(0, index);
+        times[n] = t;
+        n++;
+    }
+    return n;
+}
+
 // Audio callback - called from miniaudio's audio thread
 static void audio_callback(ma_device* device, void* output, const void* input, ma_uint32 frame_count) {
     MH_AudioDevice* dev = (MH_AudioDevice*)device->pUserData;
@@ -559,19 +610,35 @@ static void audio_callback(ma_device* device, void* output, const void* input, m
             dev->midi_send_buffer, midi_events + num_midi_events,
             midi_times + num_midi_events, 256 - num_midi_events);
     }
-    // Place each event by arrival time, then stable-sort by offset: the two
-    // rings interleave in time, and mh_process_auto drops events that run
-    // backwards.
+    if (dev->sysex_pool) {
+        mh_sysex_pool_clear(dev->sysex_pool);
+        num_midi_events += drain_sysex(dev, dev->sysex_in_buffer,
+                                       midi_events + num_midi_events,
+                                       midi_times + num_midi_events,
+                                       256 - num_midi_events);
+        num_midi_events += drain_sysex(dev, dev->sysex_send_buffer,
+                                       midi_events + num_midi_events,
+                                       midi_times + num_midi_events,
+                                       256 - num_midi_events);
+    }
+    // Place each event by arrival time, then insertion-sort by (offset,
+    // time): the rings interleave in time, mh_process_auto drops events that
+    // run backwards, and a SysEx keeps its place among same-offset messages.
     for (int i = 0; i < num_midi_events; i++) {
         MH_MidiEvent ev = midi_events[i];
-        ev.sample_offset = mh_midi_time_to_offset(midi_times[i], dev->midi_prev_cb_ns,
+        const uint64_t t = midi_times[i];
+        ev.sample_offset = mh_midi_time_to_offset(t, dev->midi_prev_cb_ns,
                                                   cb_ns, frames);
         int j = i;
-        while (j > 0 && midi_events[j - 1].sample_offset > ev.sample_offset) {
+        while (j > 0 && (midi_events[j - 1].sample_offset > ev.sample_offset ||
+                         (midi_events[j - 1].sample_offset == ev.sample_offset &&
+                          midi_times[j - 1] > t))) {
             midi_events[j] = midi_events[j - 1];
+            midi_times[j] = midi_times[j - 1];
             j--;
         }
         midi_events[j] = ev;
+        midi_times[j] = t;
     }
     dev->midi_prev_cb_ns = cb_ns;
 
@@ -627,20 +694,22 @@ static void audio_callback(ma_device* device, void* output, const void* input, m
     if (dev->chain) {
         // Process through plugin chain
         if (have_params) {
-            processed = mh_chain_process_auto(dev->chain,
+            processed = mh_chain_process_auto_pool(dev->chain,
                               (const float* const*)dev->input_buffers,
                               dev->output_buffers,
                               frames,
                               midi_events, num_midi_events,
                               midi_out, 256, &num_midi_out,
-                              param_changes, num_param_changes);
+                              param_changes, num_param_changes,
+                              dev->sysex_pool);
         } else if (num_midi_events > 0) {
-            processed = mh_chain_process_midi_io(dev->chain,
+            processed = mh_chain_process_midi_io_pool(dev->chain,
                               (const float* const*)dev->input_buffers,
                               dev->output_buffers,
                               frames,
                               midi_events, num_midi_events,
-                              midi_out, 256, &num_midi_out);
+                              midi_out, 256, &num_midi_out,
+                              dev->sysex_pool);
         } else {
             processed = mh_chain_process(dev->chain,
                        (const float* const*)dev->input_buffers,
@@ -663,20 +732,21 @@ static void audio_callback(ma_device* device, void* output, const void* input, m
                 flat[num_flat].value = param_changes[i].value;
                 num_flat++;
             }
-            processed = mh_process_auto(dev->plugin,
+            processed = mh_process_auto_pool(dev->plugin,
                               (const float* const*)dev->input_buffers,
                               dev->output_buffers,
                               frames,
                               midi_events, num_midi_events,
                               midi_out, 256, &num_midi_out,
-                              flat, num_flat);
+                              flat, num_flat, dev->sysex_pool);
         } else if (num_midi_events > 0) {
-            processed = mh_process_midi_io(dev->plugin,
+            processed = mh_process_midi_io_pool(dev->plugin,
                               (const float* const*)dev->input_buffers,
                               dev->output_buffers,
                               frames,
                               midi_events, num_midi_events,
-                              midi_out, 256, &num_midi_out);
+                              midi_out, 256, &num_midi_out,
+                              dev->sysex_pool);
         } else {
             processed = mh_process(dev->plugin,
                        (const float* const*)dev->input_buffers,
@@ -700,8 +770,22 @@ static void audio_callback(ma_device* device, void* output, const void* input, m
             // Full ring: drop the event and count it. Dropping is the only
             // option that keeps the callback bounded, and a caller can see
             // it happened via mh_audio_get_midi_out_dropped().
-            if (!mh_midi_ringbuffer_push(dev->midi_out_buffer, &midi_out[i]))
+            const unsigned char* data;
+            int len;
+            if (midi_out[i].status == MH_MIDI_SYSEX) {
+                // The record, then its marker; room for the marker is checked
+                // first so a record is never queued without one.
+                if (!mh_midi_ringbuffer_can_push(dev->midi_out_buffer) ||
+                    !mh_sysex_pool_get(dev->sysex_pool,
+                                       mh_sysex_event_index(&midi_out[i]),
+                                       &data, &len) ||
+                    !mh_sysex_ring_push(dev->sysex_out_buffer, data, len, 0))
+                    mh_atomic_inc_long(&dev->midi_out_dropped);
+                else
+                    mh_midi_ringbuffer_push(dev->midi_out_buffer, &midi_out[i]);
+            } else if (!mh_midi_ringbuffer_push(dev->midi_out_buffer, &midi_out[i])) {
                 mh_atomic_inc_long(&dev->midi_out_dropped);
+            }
         }
     }
 
@@ -893,6 +977,7 @@ MH_AudioDevice* mh_audio_open(MH_Plugin* plugin, const MH_AudioConfig* config,
     dev->midi_in_buffer = mh_midi_ringbuffer_create(256);
     dev->midi_send_buffer = mh_midi_ringbuffer_create(256);
     dev->midi_out_buffer = mh_midi_ringbuffer_create(256);
+    create_sysex_buffers(dev);
 
     // Create parameter ring buffers. Sized well past any plausible control
     // rate: a surface sending a thousand values a second fills two of these
@@ -1107,6 +1192,7 @@ MH_AudioDevice* mh_audio_open_chain(MH_PluginChain* chain, const MH_AudioConfig*
     dev->midi_in_buffer = mh_midi_ringbuffer_create(256);
     dev->midi_send_buffer = mh_midi_ringbuffer_create(256);
     dev->midi_out_buffer = mh_midi_ringbuffer_create(256);
+    create_sysex_buffers(dev);
 
     // Create parameter ring buffers. Sized well past any plausible control
     // rate: a surface sending a thousand values a second fills two of these
@@ -1171,6 +1257,10 @@ void mh_audio_close(MH_AudioDevice* dev) {
     if (dev->midi_out_buffer) {
         mh_midi_ringbuffer_free(dev->midi_out_buffer);
     }
+    mh_sysex_ring_free(dev->sysex_in_buffer);
+    mh_sysex_ring_free(dev->sysex_send_buffer);
+    mh_sysex_ring_free(dev->sysex_out_buffer);
+    mh_sysex_pool_free(dev->sysex_pool);
     // Before the ring it produces into is freed. mh_osc_server_close joins
     // the socket thread, so no push can be in flight afterwards.
     if (dev->osc_server) {
@@ -1405,6 +1495,8 @@ int mh_audio_send_midi(MH_AudioDevice* dev, unsigned char status, unsigned char 
     // Note: NOT midi_in_buffer -- that ring has the libremidi input thread as
     // its single producer. See the struct comment.
     if (!dev || !dev->midi_send_buffer) return 0;
+    // An MH_MIDI_SYSEX event indexes the callback's pool; see mh_audio_send_sysex.
+    if (status == MH_MIDI_SYSEX) return 0;
 
     MH_MidiEvent event;
     event.sample_offset = 0;  // set from the send time by the audio thread
@@ -1413,6 +1505,16 @@ int mh_audio_send_midi(MH_AudioDevice* dev, unsigned char status, unsigned char 
     event.data2 = data2;
 
     return mh_midi_ringbuffer_push_at(dev->midi_send_buffer, &event, mh_midi_clock_ns());
+}
+
+int mh_audio_send_sysex(MH_AudioDevice* dev, const unsigned char* data, int len) {
+    // Same single-producer rule as mh_audio_send_midi, on a ring of its own.
+    if (!dev || !dev->sysex_send_buffer || !data) return 0;
+    if (len < 2 || len > MH_SYSEX_MAX_LEN || data[0] != 0xF0 || data[len - 1] != 0xF7)
+        return 0;
+    for (int i = 1; i < len - 1; i++)
+        if (data[i] >= 0x80) return 0;
+    return mh_sysex_ring_push(dev->sysex_send_buffer, data, len, mh_midi_clock_ns());
 }
 
 // Parse a decimal integer occupying the whole of [begin, end).

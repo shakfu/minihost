@@ -155,7 +155,24 @@ int mh_bus_process_midi_io(MH_PluginBus* graph,
                            int* num_midi_out,
                            int* midi_out_overflow);
 
+// mh_bus_process_midi_io with a SysEx pool for this call, which every
+// branch uses (see MH_SysExPool in minihost.h). Branch MIDI output that
+// refers to it is merged unchanged. NULL is the same as the plain function,
+// which drops SysEx.
+int mh_bus_process_midi_io_pool(MH_PluginBus* graph,
+                                const float* const* inputs,
+                                float* const* outputs,
+                                int nframes,
+                                const MH_MidiEvent* midi_in,
+                                int num_midi_in,
+                                MH_MidiEvent* midi_out,
+                                int midi_out_capacity,
+                                int* num_midi_out,
+                                int* midi_out_overflow,
+                                MH_SysExPool* pool);
+
 // Properties
+
 int mh_bus_get_num_input_channels(MH_PluginBus* graph);
 int mh_bus_get_num_output_channels(MH_PluginBus* graph);
 double mh_bus_get_sample_rate(MH_PluginBus* graph);

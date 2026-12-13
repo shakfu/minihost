@@ -101,6 +101,12 @@ int mh_midi_ringbuffer_push_at(MH_MidiRingBuffer* rb, const MH_MidiEvent* event,
     return 1;
 }
 
+int mh_midi_ringbuffer_can_push(MH_MidiRingBuffer* rb) {
+    if (!rb) return 0;
+    const int next_write = (rb->write_pos.load(std::memory_order_relaxed) + 1) & rb->mask;
+    return next_write != rb->read_pos.load(std::memory_order_acquire);
+}
+
 int mh_midi_ringbuffer_pop(MH_MidiRingBuffer* rb, MH_MidiEvent* event) {
     if (!rb || !event) return 0;
 

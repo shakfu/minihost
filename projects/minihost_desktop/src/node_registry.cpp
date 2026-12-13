@@ -708,7 +708,7 @@ NodeKindEntry makeMidiInput()
             fmi.id      = s.id;
             fmi.node_id = nid;
             if (! project::readMidiFileEvents(
-                      s.source, (double) d.sample_rate, fmi.events))
+                      s.source, (double) d.sample_rate, fmi.events, &fmi.sysex))
                 throw std::runtime_error(
                     ("midi_input " + s.id + ": failed to read MIDI file "
                      + s.source.getFullPathName()).toStdString());

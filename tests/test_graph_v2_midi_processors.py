@@ -86,7 +86,7 @@ def test_filter_channel_mask():
         (1, 0x91, 60, 100),  # ch 1 -- blocked
         (2, 0x95, 60, 100),  # ch 5 -- kept
         (3, 0xB1, 7, 80),  # ch 1 CC -- blocked
-        (4, 0xF0, 0, 0),  # system -- always passes
+        (4, b"\xf0\x7e\x01\xf7"),  # system (SysEx) -- always passes
     ]
     g.set_midi_input_events(mi, events)
     g.render_block(
@@ -96,7 +96,7 @@ def test_filter_channel_mask():
     assert drained == [
         (0, 0x90, 60, 100),
         (2, 0x95, 60, 100),
-        (4, 0xF0, 0, 0),
+        (4, b"\xf0\x7e\x01\xf7"),
     ]
 
 

@@ -26,6 +26,38 @@
 | `mh_process_double` | Process audio with 64-bit double precision |
 | `mh_supports_double` | Check if plugin supports native double precision |
 
+### System Exclusive
+
+`MH_MidiEvent` holds three bytes, so a SysEx message lives in an `MH_SysExPool` and the event refers to it: status `MH_MIDI_SYSEX` (`0xF0`), and `data1 | data2 << 8` is the message's index in the pool. A pool holds one block. Clear it, add the input messages, process, then read output messages by index.
+
+| Function | Description |
+|----------|-------------|
+| `mh_sysex_pool_create` / `mh_sysex_pool_free` | Fixed capacity in messages and bytes; never allocates afterwards |
+| `mh_sysex_pool_clear` | Empty the pool; indices become invalid |
+| `mh_sysex_pool_add` | Copy in a complete message. Returns its index, -1 if malformed, -2 if full |
+| `mh_sysex_pool_get` / `mh_sysex_pool_count` | Read a message by index; number held |
+| `mh_sysex_event` / `mh_sysex_event_index` | Build an event for an index; read the index back (-1 if not SysEx) |
+| `mh_process_midi_io_pool` / `mh_process_sidechain_midi_io_pool` / `mh_process_auto_pool` | The plain functions, with a pool for this call |
+| `mh_get_sysex_dropped` | SysEx the last process call dropped: no pool, a bad index, or a full pool |
+
+```c
+MH_SysExPool* pool = mh_sysex_pool_create(64, 64 * 1024);
+
+mh_sysex_pool_clear(pool);
+MH_MidiEvent in[1] = { mh_sysex_event(0, mh_sysex_pool_add(pool, dump, dump_len)) };
+MH_MidiEvent out[256];
+int n_out = 0;
+mh_process_midi_io_pool(p, inputs, outputs, nframes, in, 1, out, 256, &n_out, pool);
+for (int i = 0; i < n_out; i++) {
+    const unsigned char* data;
+    int len;
+    if (mh_sysex_pool_get(pool, mh_sysex_event_index(&out[i]), &data, &len))
+        handle_sysex(data, len);
+}
+```
+
+Without a pool a plugin ignores SysEx events and discards SysEx it emits. Chains and buses take a pool per call (`mh_chain_process_midi_io_pool`, `mh_chain_process_auto_pool`, `mh_bus_process_midi_io_pool`) and pass it to every plugin inside, so events move between plugins unchanged. A graph keeps one (`mh_graph_set_sysex_pool`), because its input is staged before `mh_graph_render_block`. Added in C ABI 2.13.0.
+
 ### Parameters
 
 | Function | Description |
@@ -191,6 +223,7 @@ for (int i = 0; i < count; i++) {
 | `mh_audio_is_midi_input_virtual` | Check if MIDI input is a virtual port |
 | `mh_audio_is_midi_output_virtual` | Check if MIDI output is a virtual port |
 | `mh_audio_send_midi` | Send MIDI event programmatically to plugin |
+| `mh_audio_send_sysex` | Send a SysEx message to the plugin (own queue). SysEx from MIDI input ports reaches the plugin, and SysEx the plugin emits reaches the MIDI output |
 
 ### Parameter Changes
 
@@ -340,6 +373,7 @@ Scope, stated rather than discovered later:
 | `mh_chain_reset` | Reset all plugins in chain |
 | `mh_chain_set_non_realtime` | Set non-realtime mode for all plugins |
 | `mh_chain_get_tail_seconds` | Get maximum tail length (max of all plugins) |
+| `mh_chain_process_midi_io_pool` / `mh_chain_process_auto_pool` | The plain functions, with a SysEx pool every plugin in the chain uses for this call |
 
 ---
 
@@ -360,6 +394,7 @@ Parallel-branches-summed routing: fan one input to N `MH_PluginChain` branches a
 | `mh_bus_get_num_input_channels` / `mh_bus_get_num_output_channels` | Configured channel counts |
 | `mh_bus_get_sample_rate` / `mh_bus_get_max_block_size` | Configured sample rate / block size |
 | `mh_bus_get_latency_samples` / `mh_bus_get_tail_seconds` | Maximum latency / tail across branches |
+| `mh_bus_process_midi_io_pool` | `mh_bus_process_midi_io`, with a SysEx pool every branch uses for this call |
 
 The general DAG executor (Python `PluginGraph`) lives in `minihost_graph_v2.h` as the `mh_graph_*` / `MH_PluginGraph` family, with a C++ RAII wrapper `minihost::PluginGraph` in `minihost_graph_v2.hpp`. Its surface is large (node add/connect, MIDI routing, automation, `mh_graph_compile`, `mh_graph_render_block`); see the header for the full API.
 
@@ -479,9 +514,10 @@ Added in C ABI 2.7.0.
 | Function | Description |
 |----------|-------------|
 | `mh_midi_file_load` | Read a standard MIDI file into one time-ordered `MH_MidiEvent` array |
+| `mh_midi_file_load_sysex` | As `mh_midi_file_load`, also keeping SysEx as events indexing a pool sized to the file |
 | `mh_midi_file_free` | Release an array returned by `mh_midi_file_load` |
 
-Tracks are merged, the file's tempo map is applied, and meta events are dropped (they have no `MH_MidiEvent` form). `sample_offset` is absolute -- measured in samples from the start of the file at the rate you pass in -- so rebase it per block before handing events to a plugin:
+Tracks are merged, the file's tempo map is applied, and meta events are dropped (they have no `MH_MidiEvent` form). `mh_midi_file_load` also drops SysEx; `mh_midi_file_load_sysex` keeps it, in a pool that spans the whole file, so copy each message into the block's pool when slicing. `sample_offset` is absolute -- measured in samples from the start of the file at the rate you pass in -- so rebase it per block before handing events to a plugin:
 
 ```c
 MH_MidiEvent* events = NULL;

@@ -28,6 +28,7 @@
 
 #include "project.h"
 #include "rt_param_queue.h"
+#include "sysex_ringbuffer.h"
 #include "take_recorder.h"
 
 #include "minihost_midi.h"
@@ -425,6 +426,15 @@ private:
     std::array<MidiSlot, kMidiRingCapacity>        midi_ring_{};
     std::atomic<std::size_t>                       midi_head_{ 0 };
     std::atomic<std::size_t>                       midi_tail_{ 0 };
+    // A SysEx message goes into sysex_ring_, then an MH_MIDI_SYSEX marker
+    // into midi_ring_ keeps its place. The audio thread copies each into
+    // live_sysex_, cleared per callback, and stageLiveSysEx_ into the graph's
+    // pool per chunk. 256 KiB holds the largest message.
+    std::unique_ptr<MH_SysExRing, void (*)(MH_SysExRing*)> sysex_ring_{
+        mh_sysex_ring_create(256 * 1024), &mh_sysex_ring_free };
+    std::unique_ptr<MH_SysExPool, void (*)(MH_SysExPool*)> live_sysex_{
+        mh_sysex_pool_create(256, 128 * 1024), &mh_sysex_pool_free };
+    void stageLiveSysEx_();
     // Note-ons for popNoteEntry: MIDI thread in, message thread out.
     struct NoteEntry { int note, velocity; };
     static constexpr std::size_t kNoteEntryCapacity = 64;

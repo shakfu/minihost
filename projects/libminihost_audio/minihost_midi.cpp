@@ -3,6 +3,7 @@
 
 #include "minihost_midi.h"
 #include "midi_ringbuffer.h"
+#include "sysex_ringbuffer.h"
 #include "midi_message_length.h"
 
 #include <atomic>
@@ -348,6 +349,7 @@ MH_MidiIn* mh_midi_in_open(int port_index, MH_MidiCallback callback, void* user_
         midi_in->user_data = user_data;
 
         libremidi::input_configuration config;
+        config.ignore_sysex = false;  // libremidi drops SysEx by default
         config.on_message = [midi_in](const libremidi::message& msg) {
             if (midi_in->callback && !msg.bytes.empty()) {
                 midi_in->callback(msg.bytes.data(), msg.bytes.size(), midi_in->user_data);
@@ -399,6 +401,7 @@ MH_MidiIn* mh_midi_in_open_virtual(const char* port_name, MH_MidiCallback callba
         midi_in->user_data = user_data;
 
         libremidi::input_configuration config;
+        config.ignore_sysex = false;  // libremidi drops SysEx by default
         config.on_message = [midi_in](const libremidi::message& msg) {
             if (midi_in->callback && !msg.bytes.empty()) {
                 midi_in->callback(msg.bytes.data(), msg.bytes.size(), midi_in->user_data);
@@ -533,6 +536,7 @@ int mh_midi_out_send(MH_MidiOut* midi_out, const unsigned char* data, size_t len
 struct MH_MidiOutPump {
     MH_MidiOut*        out  = nullptr;
     MH_MidiRingBuffer* ring = nullptr;
+    MH_SysExRing*      sysex = nullptr;  // optional
     std::atomic<bool>  running{ false };
     std::thread        thread;
 };
@@ -543,28 +547,44 @@ static void midi_out_pump_drain(MH_MidiOutPump* pump) {
         int n = mh_midi_ringbuffer_pop_all(pump->ring, events, 64);
         if (n <= 0) return;
         for (int i = 0; i < n; ++i) {
+            // An MH_MIDI_SYSEX event marks the place of the next SysEx record.
+            const unsigned char* data;
+            int len;
+            uint64_t t;
+            if (events[i].status == MH_MIDI_SYSEX) {
+                if (pump->sysex && mh_sysex_ring_peek(pump->sysex, &data, &len, &t)) {
+                    mh_midi_out_send(pump->out, data, (size_t)len);
+                    mh_sysex_ring_pop(pump->sysex);
+                }
+                continue;
+            }
             const unsigned char msg[3] = { events[i].status,
                                            events[i].data1,
                                            events[i].data2 };
             // Length comes from the status byte: a fixed 3 appends data2 to a
             // Program Change or Channel Pressure, and two zero bytes to a
             // real-time message, which the receiver reads as the start of the
-            // next message. A status with no 3-byte form (System Exclusive,
-            // which MH_MidiEvent cannot carry) is dropped, not truncated.
-            const int len = mh_midi_message_length(msg[0]);
-            if (len > 0)
-                mh_midi_out_send(pump->out, msg, (size_t)len);
+            // next message.
+            const int msg_len = mh_midi_message_length(msg[0]);
+            if (msg_len > 0)
+                mh_midi_out_send(pump->out, msg, (size_t)msg_len);
         }
     }
 }
 
 MH_MidiOutPump* mh_midi_out_pump_start(MH_MidiOut* out, struct MH_MidiRingBuffer* ring) {
+    return mh_midi_out_pump_start_sysex(out, ring, nullptr);
+}
+
+MH_MidiOutPump* mh_midi_out_pump_start_sysex(MH_MidiOut* out, struct MH_MidiRingBuffer* ring,
+                                             struct MH_SysExRing* sysex) {
     if (!out || !ring) return nullptr;
 
     auto* pump = new (std::nothrow) MH_MidiOutPump();
     if (!pump) return nullptr;
     pump->out  = out;
     pump->ring = ring;
+    pump->sysex = sysex;
     pump->running.store(true, std::memory_order_release);
 
     try {

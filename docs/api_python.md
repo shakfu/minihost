@@ -109,7 +109,7 @@ All audio inputs accept `AudioBuffer`, `numpy.ndarray`, or any 2D float32 c-cont
 | `process_sidechain_midi(main_in, main_out, sidechain_in, midi_in, midi_out_capacity=256)` | Process with sidechain input and MIDI; returns output events |
 | `process_double(input, output)` | Process with 64-bit double precision. Buffers dtype: `float64` (currently numpy-only) |
 
-MIDI events are tuples of `(sample_offset, status, data1, data2)`. Parameter changes are tuples of `(sample_offset, param_index, value)`.
+MIDI events are tuples of `(sample_offset, status, data1, data2)`. A SysEx event is `(sample_offset, bytes)`: the complete message, `0xF0` through `0xF7`, with data bytes below `0x80`. It is accepted in every `midi_in` list (`Plugin`, `PluginChain`, `PluginBus`, `PluginGraph`, `process_audio(midi=...)`) and returned the same way. Code that unpacks four values from every output event fails when a plugin emits SysEx. Parameter changes are tuples of `(sample_offset, param_index, value)`.
 
 ### Parameters
 
@@ -325,7 +325,8 @@ When `capture=True`, the audio device opens in duplex mode: system audio input i
 |--------|-------------|
 | `start()` | Start audio playback |
 | `stop()` | Stop audio playback |
-| `send_midi(status, data1, data2)` | Send MIDI event programmatically |
+| `send_midi(status, data1, data2)` | Send MIDI event programmatically. Raises for status `0xF0` |
+| `send_sysex(data)` | Send a SysEx message (`0xF0` through `0xF7`). Its own queue, so it may be called from a different thread than `send_midi` |
 | `connect_midi_input(port_index)` | Connect MIDI input port |
 | `connect_midi_output(port_index)` | Connect MIDI output port |
 | `disconnect_midi_input()` | Disconnect MIDI input |
@@ -446,6 +447,7 @@ MidiFile()
 | `add_control_change(track, tick, channel, controller, value)` | Add CC event |
 | `add_program_change(track, tick, channel, program)` | Add program change |
 | `add_pitch_bend(track, tick, channel, value)` | Add pitch bend event |
+| `add_sysex(track, tick, data)` | Add a SysEx message; `data` is the complete message, `0xF0` through `0xF7` |
 | `get_events(track)` | Get all events from track as list of dicts |
 | `make_absolute_ticks()` | Convert delta ticks to absolute |
 | `make_delta_ticks()` | Convert absolute ticks to delta |
@@ -458,7 +460,7 @@ Events returned by `get_events()` have these keys depending on type:
 
 | Key | Types | Description |
 |-----|-------|-------------|
-| `type` | all | Event type: `note_on`, `note_off`, `control_change`, `program_change`, `pitch_bend`, `tempo` |
+| `type` | all | Event type: `note_on`, `note_off`, `control_change`, `program_change`, `pitch_bend`, `sysex`, `tempo` |
 | `tick` | all | Tick position |
 | `seconds` | all | Time in seconds |
 | `channel` | note/CC/program/pitch_bend | MIDI channel (0-15) |
@@ -468,6 +470,7 @@ Events returned by `get_events()` have these keys depending on type:
 | `value` | control_change, pitch_bend | Value |
 | `program` | program_change | Program number (0-127) |
 | `bpm` | tempo | Tempo in BPM |
+| `data` | sysex | The complete message as `bytes`, `0xF0` through `0xF7` |
 
 ---
 

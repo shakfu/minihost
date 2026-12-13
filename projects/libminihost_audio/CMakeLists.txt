@@ -16,6 +16,7 @@ set(_minihost_audio_sources
     minihost_audio.c
     minihost_audiofile.c
     midi_ringbuffer.cpp
+    sysex_ringbuffer.cpp
     param_ringbuffer.cpp
     transport_ringbuffer.cpp
     audio_ringbuffer.cpp
